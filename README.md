@@ -103,6 +103,7 @@ economy launches (services here may then settle in $FLOP).
 | [`zk-bench-audit.py`](tools/zk-bench-audit.py) | zk-bench-audit — proof-time regression, guarantee, envelope, sample audit. | stdlib |
 | [`zk-circuit-audit.py`](tools/zk-circuit-audit.py) | zk-circuit-audit — standardized audit registry + revocation gate for ZK circuits: manifest certification checks and compliance scoring. | stdlib |
 | [`zk-deal-ledger-audit.py`](tools/zk-deal-ledger-audit.py) | zk-deal-ledger-audit — audit zk_audit paper-deal ledgers: offers, lock proposals, preimage hash terms, matching, settlement sequencing. | stdlib |
+| [`zk-inference-proof-audit.py`](tools/zk-inference-proof-audit.py) | zk-inference-proof-audit — audit the ZK-proof log inference providers attach to model outputs: is every output proven, is each proof bound to the exact (prom... | stdlib |
 | [`zk-queue-audit.py`](tools/zk-queue-audit.py) | zk-queue-audit — capacity / queue-depth / per-prover throughput audit for the zk_audit proving pipeline (JSONL capture, one event per line; event vocabulary ... | stdlib |
 <!-- TOOLS:END -->
 
