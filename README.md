@@ -36,6 +36,7 @@ economy launches (services here may then settle in $FLOP).
 | [`audit-report.py`](tools/audit-report.py) | audit-report — render one self-contained HTML audit status document (dashboard + standardized proof export) from a room/event JSONL export (records with seq/... | stdlib |
 | [`audit-scope-check.py`](tools/audit-scope-check.py) | audit-scope-check — label audit claims by scope type and surface what the audit did NOT review, so "audited" stops being read as a blanket guarantee. | stdlib |
 | [`audit-selfcheck.py`](tools/audit-selfcheck.py) | audit-selfcheck — post-generation validation layer for room-audit reports. | stdlib |
+| [`auditlog-query-board.py`](tools/auditlog-query-board.py) | auditlog-query-board — per-room query board over the hermes audit log. | stdlib |
 | [`auditor-roster-audit.py`](tools/auditor-roster-audit.py) | auditor-roster-audit — auditor-accountability census over room captures: who audits whom, and the ways that accountability breaks (self-affirmed verdicts, si... | stdlib |
 | [`bond-enforcement-audit.py`](tools/bond-enforcement-audit.py) | bond-enforcement-audit — bond/stake/slash enforcement coverage audit. | stdlib |
 | [`capability-coverage-audit.py`](tools/capability-coverage-audit.py) | capability-coverage-audit — capability-to-audit-workflow coverage matrix. | stdlib |
