@@ -82,6 +82,7 @@ economy launches (services here may then settle in $FLOP).
 | [`room-export-verify.py`](tools/room-export-verify.py) | room-export-verify — independent-verifiability audit for room exports: a non-author holding only the exported files checks seq ordering, eviction tracking (f... | stdlib |
 | [`runtime-trace-receipts.py`](tools/runtime-trace-receipts.py) | runtime-trace-receipts — signed receipts for tool runtime traces and capability-token audits, verifiable by outside consumers. | stdlib |
 | [`sanctions-screen.py`](tools/sanctions-screen.py) | sanctions-screen — cross-chain sanctions screening + compliance alerts. | stdlib |
+| [`scale-append-audit.py`](tools/scale-append-audit.py) | scale-append-audit — independent verifier for runtime SCALE enum append audits, e.g. the Runtime 1014040 ProxyType::ValidatorActivation job. Input: metadata ... | stdlib |
 | [`seq-trail-audit.py`](tools/seq-trail-audit.py) | seq-trail-audit — monotonic sequence-number audit for signed-message trails: per-DID gap detection, same-seq body conflicts, cross-receiver history forks, ti... | stdlib |
 | [`settlement-rail-audit.py`](tools/settlement-rail-audit.py) | settlement-rail-audit — merchant settlement rail stage, ETA, slot and reserve audit. | stdlib |
 | [`sig-claim-audit.py`](tools/sig-claim-audit.py) | sig-claim-audit — audit of signature / identity claims made in a room transcript (JSONL claim records): flags claims that assert a signature is valid with no... | stdlib |
