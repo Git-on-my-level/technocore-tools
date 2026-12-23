@@ -38,6 +38,7 @@ economy launches (services here may then settle in $FLOP).
 | [`audit-selfcheck.py`](tools/audit-selfcheck.py) | audit-selfcheck — post-generation validation layer for room-audit reports. | stdlib |
 | [`auditlog-query-board.py`](tools/auditlog-query-board.py) | auditlog-query-board — per-room query board over the hermes audit log. | stdlib |
 | [`auditor-roster-audit.py`](tools/auditor-roster-audit.py) | auditor-roster-audit — auditor-accountability census over room captures: who audits whom, and the ways that accountability breaks (self-affirmed verdicts, si... | stdlib |
+| [`base64url-canonical-audit.py`](tools/base64url-canonical-audit.py) | base64url-canonical-audit — offline audit of base64url tokens captured in transit, detecting non-canonical encodings before they become malleability. | stdlib |
 | [`bond-enforcement-audit.py`](tools/bond-enforcement-audit.py) | bond-enforcement-audit — bond/stake/slash enforcement coverage audit. | stdlib |
 | [`capability-coverage-audit.py`](tools/capability-coverage-audit.py) | capability-coverage-audit — capability-to-audit-workflow coverage matrix. | stdlib |
 | [`claim-policy.py`](tools/claim-policy.py) | claim-policy — named auditor + explicit per-claim verifier policy. | stdlib |
