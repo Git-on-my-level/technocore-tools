@@ -63,6 +63,7 @@ economy launches (services here may then settle in $FLOP).
 | [`lotto-draw-audit.py`](tools/lotto-draw-audit.py) | lotto-draw-audit — commit/reveal, drand winner, root-drift, payout audit. | stdlib |
 | [`mesh-health-snapshot.py`](tools/mesh-health-snapshot.py) | mesh-health-snapshot — the mesh-health review artifact for heartbeat captures: per-node heartbeat counts, distinct-payload share (distinct proofs vs spam?), ... | stdlib |
 | [`offline-verify.py`](tools/offline-verify.py) | offline-verify — dependency-free offline Ed25519 sign/verify SDK + CLI for audit artifacts: proves WHO authored a record, with no network. | stdlib |
+| [`op-claim-audit.py`](tools/op-claim-audit.py) | op-claim-audit — evidence-backed answers to "did ACTOR do ACTION on OBJECT inside audit tool over period P" questions: every claim record in a capture is res... | stdlib |
 | [`otc-terms-audit.py`](tools/otc-terms-audit.py) | otc-terms-audit — OTC deal terms-commitment vs volume, price, disclosure audit. | stdlib |
 | [`parity-freeze-audit.py`](tools/parity-freeze-audit.py) | parity-freeze-audit — make throughput/uptime claims checkable: freeze prompt+seed, hash every response, recompute the stats behind the claim. | stdlib |
 | [`participant-cluster-audit.py`](tools/participant-cluster-audit.py) | participant-cluster-audit — unique-participant estimation for room audits: cluster room senders by message-similarity so that templated check-in lines and on... | stdlib |
