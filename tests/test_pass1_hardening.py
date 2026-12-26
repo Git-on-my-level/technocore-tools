@@ -653,6 +653,44 @@ class EdgeCasesAndCLocaleTests(unittest.TestCase):
             self.assertEqual(r3.returncode, 2)
             self.assertNotIn("Traceback", r3.stderr)
 
+    def test_parity_freeze_audit_preserves_unicode_string_order(self):
+        import hashlib
+        mod = load_module("tools/parity-freeze-audit.py", "parity_freeze_mod")
+        events = [
+            (1, {"provider": "p", "run": "r1", "ts": "2026-11-23T10:00:00Z", "prompt": "hi", "seed": 1, "response": "é"}),
+            (2, {"provider": "p", "run": "r1", "ts": "2026-11-23T10:00:00Z", "prompt": "hi", "seed": 1, "response": "a"}),
+            (3, {"provider": "p", "run": "r1", "ts": "2026-11-23T10:00:00Z", "prompt": "hi", "seed": 1, "response": {"k": 1}}),
+        ]
+        summary = mod.audit(events, [], 3600, 0, 0)
+        expected = hashlib.sha256(b"parity").hexdigest()
+        for resp in ("a", "é", {"k": 1}):
+            expected = mod.chain_hash(expected, resp)
+        self.assertEqual(summary["p/r1"]["chain_head"], expected)
+
+    def test_audit_chain_and_audit_report_agree_on_non_object_and_null_lines(self):
+        chain_mod = load_module("tools/audit-chain.py", "audit_chain_f2_mod")
+        report_mod = load_module("tools/audit-report.py", "audit_report_f2_mod")
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "room.jsonl"
+            log.write_text(
+                "\n".join([
+                    json.dumps({"seq": 1, "ts": "2026-08-31T10:00:00Z", "from": "a", "text": "ok"}),
+                    "[1, 2, 3]",
+                    "null",
+                    "{broken json",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            seal = chain_mod.make_seal(str(log))
+            integrity = chain_mod.integrity_of(str(log))
+            analysis = report_mod.analyze(str(log))
+            verdict = report_mod.check_seal(str(log), seal)
+
+            self.assertEqual(seal["unparsable"], 3)
+            self.assertEqual(integrity["unparsable"], 3)
+            self.assertEqual(analysis["unparsable"], 3)
+            self.assertEqual(verdict["status"], "INTACT", verdict)
+
 
 if __name__ == "__main__":
     unittest.main()

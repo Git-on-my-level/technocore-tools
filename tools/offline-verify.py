@@ -270,8 +270,6 @@ def _atomic_write_text(path, content, mode=None):
             delete=False,
         ) as fh:
             tmp_path = fh.name
-            if mode == 0o600:
-                os.chmod(tmp_path, 0o600)
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())

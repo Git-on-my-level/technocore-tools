@@ -123,7 +123,10 @@ def leaf_digest(raw_line):
         rec = json.loads(s)
     except ValueError:
         return hashlib.sha256(raw_line.encode("utf-8")).digest(), None, False
-    return hashlib.sha256(canonical(rec).encode("utf-8")).digest(), rec, True
+    digest = hashlib.sha256(canonical(rec).encode("utf-8")).digest()
+    if not isinstance(rec, dict):
+        return digest, rec, False
+    return digest, rec, True
 
 
 def scan(path):

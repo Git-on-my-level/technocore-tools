@@ -161,14 +161,16 @@ def analyze(path):
             try:
                 rec = json.loads(s)
                 d = hashlib.sha256(canonical(rec).encode()).digest()
+                parsed_json = True
             except ValueError:
                 r["unparsable"] += 1
                 note("ts", f"line {i}: not JSON")
                 rec, d = None, hashlib.sha256(raw.encode()).digest()
+                parsed_json = False
             head = hashlib.sha256(head + d).digest()
             blob += d
             if not isinstance(rec, dict):
-                if rec is not None:
+                if parsed_json:
                     r["unparsable"] += 1
                     note("ts", f"line {i}: not a JSON object")
                 continue

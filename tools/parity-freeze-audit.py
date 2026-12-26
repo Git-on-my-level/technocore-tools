@@ -208,10 +208,16 @@ def audit(events, findings, interval_s, max_gap_s, max_latency_ms):
             findings.append((WARN, "latency-outlier",
                              f"line {n}: latency {lat}ms"))
 
+    def _response_sort_key(rec):
+        resp = rec.get("response", "")
+        if isinstance(resp, str):
+            return (0, resp)
+        return (1, canonical(resp))
+
     summary = {}
     for (prov, run), slot in sorted(per_key.items()):
         evs = sorted(slot["events"], key=lambda t: (
-            t[0], canonical(t[1].get("response", ""))
+            t[0], _response_sort_key(t[1])
         ))
         head = slot["chain"]
         for ts, rec in evs:
