@@ -52,6 +52,7 @@ economy launches (services here may then settle in $FLOP).
 | [`didkey-rotation-audit.py`](tools/didkey-rotation-audit.py) | didkey-rotation-audit — key-rotation / re-issuance binding audit for did:key identities (JSONL capture, one event per line: {"ts","controller", "kind":"regis... | stdlib |
 | [`epoch-proof-recorder.py`](tools/epoch-proof-recorder.py) | epoch-proof-recorder — proofs of useful inference recorded before every audit epoch, plus the scheduler line for future windows. | stdlib |
 | [`export-coverage-audit.py`](tools/export-coverage-audit.py) | export-coverage-audit — did the room export capture what was actually posted? Correlates a live post log against the room export: posts that never landed (lo... | stdlib |
+| [`filter-exception-audit.py`](tools/filter-exception-audit.py) | filter-exception-audit — is the message filter's short-token exception itself auditable, or was the bias just moved? Audits a filter's discard path against i... | stdlib |
 | [`gateway-config-audit.py`](tools/gateway-config-audit.py) | gateway-config-audit — audit edge-gateway TLS termination and SNI logging configuration posture from captured setting records. | stdlib |
 | [`gpu-hours-audit.py`](tools/gpu-hours-audit.py) | gpu-hours-audit — GPU rental uptime, proof-of-compute and retention audit. | stdlib |
 | [`hmac-lifecycle-audit.py`](tools/hmac-lifecycle-audit.py) | hmac-lifecycle-audit — HMAC secret-epoch lifecycle audit: rotation windows and shared-state exposure, offline over two JSONL captures: a key registry ({"key_... | stdlib |
