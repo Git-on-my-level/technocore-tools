@@ -25,7 +25,6 @@ import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 
-SEVS = ("BLOCK", "WARN", "INFO")
 WITH_DRAND = ("commit", "reveal", "draw")
 
 
@@ -71,6 +70,7 @@ def load_jsonl(path):
                 rec = None
             if not isinstance(rec, dict):
                 bad.append(i)
+                rec = None
             records.append(rec)
     return records, bad
 
@@ -288,7 +288,7 @@ def _rec(ts, draw, event, **kw):
 
 def _run_capture(recs, extra=None):
     """Write recs to a temp JSONL file, run main quietly -> (rc, stdout)."""
-    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as tf:
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", encoding="utf-8", delete=False) as tf:
         for r in recs:
             tf.write((r if isinstance(r, str) else json.dumps(r)) + "\n")
         path = tf.name

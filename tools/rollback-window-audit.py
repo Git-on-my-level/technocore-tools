@@ -59,7 +59,7 @@ def parse_ts(s):
 
 def read_jsonl(path):
     """Yield (lineno, rec-or-None) for each JSONL line."""
-    with open(path, "r", errors="replace") as fh:
+    with open(path, "r", errors="replace", encoding="utf-8") as fh:
         for n, line in enumerate(fh, 1):
             line = line.strip()
             if not line:
@@ -216,9 +216,17 @@ def main(argv=None):
 
 def self_test():
     import os
+    import shutil
     import tempfile
     tmp = tempfile.mkdtemp(prefix="rbwin-")
     snaps = os.path.join(tmp, "snapshots.jsonl")
+    try:
+        _run_self_test(snaps)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_self_test(snaps):
 
     def snap(ts, op="acme-exchange", **kw):
         rec = {"ts": ts, "operator": op}
@@ -242,7 +250,7 @@ def self_test():
     assert not snapshot_ok({"ts": "2026-08-01T00:00:00Z", "operator": ""})
 
     # five monthly snapshots, 72h throughout, spanning ~120 days
-    with open(snaps, "w") as fh:
+    with open(snaps, "w", encoding="utf-8") as fh:
         for m, d in ((5, 2), (6, 1), (7, 1), (8, 1), (9, 1)):
             fh.write(snap(f"2026-{m:02d}-{d:02d}T00:00:00Z",
                           rollback_hours=72, mode="retain") + "\n")
@@ -250,7 +258,7 @@ def self_test():
     assert rc == 0, "months of 72h snapshots with monthly cadence is clean"
 
     # same series but one snapshot flips the window off -> FAIL
-    with open(snaps, "w") as fh:
+    with open(snaps, "w", encoding="utf-8") as fh:
         rows = [(5, 2, 72), (6, 1, 72), (7, 1, None), (8, 1, 72),
                 (9, 1, 72)]
         for m, d, h in rows:
@@ -262,7 +270,7 @@ def self_test():
     assert rc_probe(snaps, ["--now", "2026-09-05T00:00:00Z"]) == 1
 
     # window 72 -> 24 is a 66% shrink -> WARN; 72 -> 48 is 33% -> clean
-    with open(snaps, "w") as fh:
+    with open(snaps, "w", encoding="utf-8") as fh:
         fh.write(snap("2026-05-02T00:00:00Z", rollback_hours=72) + "\n")
         fh.write(snap("2026-06-01T00:00:00Z", rollback_hours=24) + "\n")
         for m in (7, 8, 9):
@@ -274,13 +282,13 @@ def self_test():
     assert not any(c == "window-shrink" for _, c, _ in f), f
 
     # below-floor reading -> FAIL
-    with open(snaps, "w") as fh:
+    with open(snaps, "w", encoding="utf-8") as fh:
         fh.write(snap("2026-05-02T00:00:00Z", rollback_hours=8) + "\n")
     f, _ = audit(snaps, None, 24, 90, 7, 50, 14, None)
     assert any(c == "window-below-floor" for _, c, _ in f), f
 
     # 60-day silent gap -> coverage-gap WARN
-    with open(snaps, "w") as fh:
+    with open(snaps, "w", encoding="utf-8") as fh:
         fh.write(snap("2026-05-02T00:00:00Z", rollback_hours=72) + "\n")
         fh.write(snap("2026-07-01T00:00:00Z", rollback_hours=72) + "\n")
         fh.write(snap("2026-12-01T00:00:00Z", rollback_hours=72) + "\n")
@@ -288,7 +296,7 @@ def self_test():
     assert any(c == "coverage-gap" for _, c, _ in f), f
 
     # short series -> short-span WARN even though every reading is fine
-    with open(snaps, "w") as fh:
+    with open(snaps, "w", encoding="utf-8") as fh:
         fh.write(snap("2026-08-01T00:00:00Z", rollback_hours=72) + "\n")
         fh.write(snap("2026-08-20T00:00:00Z", rollback_hours=72) + "\n")
     f, s = audit(snaps, None, 24, 90, 7, 50, 14, None)
@@ -306,7 +314,7 @@ def self_test():
     assert not any(c == "stale-config" for _, c, _ in f), f
 
     # two operators: filter isolates one; unknown filter name warns
-    with open(snaps, "w") as fh:
+    with open(snaps, "w", encoding="utf-8") as fh:
         fh.write(snap("2026-05-02T00:00:00Z", op="alpha",
                       rollback_hours=72) + "\n")
         fh.write(snap("2026-05-03T00:00:00Z", op="beta",
@@ -323,7 +331,7 @@ def self_test():
     assert rc == 1, "filtered-out operator leaves a warning"
 
     # malformed lines and usage paths
-    with open(snaps, "w") as fh:
+    with open(snaps, "w", encoding="utf-8") as fh:
         fh.write(snap("2026-05-02T00:00:00Z", rollback_hours=72) + "\n")
         fh.write("{oops\n")
     rc = main([snaps])

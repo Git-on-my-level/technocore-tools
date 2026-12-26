@@ -26,7 +26,10 @@ import base64
 import datetime as dt
 import hashlib
 import json
+import os
+import stat
 import sys
+import tempfile
 
 # ------------------------------------------- Ed25519 (RFC 8032, pure python)
 P = 2**255 - 19
@@ -299,10 +302,58 @@ def build_exhibit(log_path, seed, anchor_spec, tool_ver="tn1"):
             "sig": base64.b64encode(sig).decode()}
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _atomic_write_text(path, content):
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    try:
+        st = os.lstat(target)
+        mode = stat.S_IMODE(st.st_mode) if not stat.S_ISLNK(st.st_mode) else None
+    except FileNotFoundError:
+        mode = None
+    if mode is None:
+        u = os.umask(0o077)
+        os.umask(u)
+        mode = 0o666 & ~u
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent,
+            prefix=f".{os.path.basename(target)}.", suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def verify_exhibit(exhibit, log_path, seq=None, stale_s=86400):
     """Returns (rc, findings). rc 0 clean, 1 BLOCK/WARN findings."""
+    if not isinstance(exhibit, dict):
+        return 1, ["BLOCK exhibit is not a JSON object"]
     f = []
-    payload = exhibit.get("payload") or {}
+    payload = exhibit.get("payload")
+    if not isinstance(payload, dict):
+        return 1, ["BLOCK exhibit payload is missing or not a JSON object"]
     try:
         leaves, n_rows, n_bad, first, last = load_leaves(log_path)
     except OSError as e:
@@ -353,7 +404,6 @@ def verify_exhibit(exhibit, log_path, seq=None, stale_s=86400):
 
 
 def self_test():
-    tmp = "/tmp/tn_selftest_room.jsonl"
     rows = [
         (101, "2026-10-09T04:30:00Z", "did:key:zA", "deal: 4.2 ETH locked"),
         (102, "2026-10-09T04:35:00Z", "did:key:zB", "ack — 0xdeadbeef @1717"),
@@ -361,74 +411,77 @@ def self_test():
         (104, "2026-10-09T04:45:00Z", "did:key:zC", "not json raw"),
         (105, "2026-10-09T04:47:00Z", "did:key:zB", "hashes+block clocks"),
     ]
-    with open(tmp, "w") as fh:
-        for s, t, frm, txt in rows:
-            fh.write(json.dumps({"seq": s, "ts": t, "from": frm,
-                                 "text": txt}) + "\n")
-        fh.write("{not json at all\n")
-    seed = bytes(range(32))
-    anchor_ok = "chain=flopnet,height=1717,hash=0xdeadbeef,ts=2026-10-09T05:00:00Z"
-    ex = build_exhibit(tmp, seed, anchor_ok)
-    sig = base64.b64decode(ex["sig"])  # signature binds payload, determin.
-    assert ed25519_verify(bytes.fromhex(ex["pubkey"]),
-                          freeze(ex["payload"]), sig), "sig must verify"
-    assert ed25519_sign(seed, freeze(ex["payload"])) == sig, "deterministic"
-    assert ex["payload"]["count"] == 6 and ex["payload"]["bad_lines"] == 1
-    assert ex["did"].startswith("did:key:z")  # did:key multibase from pub
-    rc, f = verify_exhibit(ex, tmp)
-    assert rc == 0 and f == [], ("clean verify", rc, f)
-    rc, f = verify_exhibit(ex, tmp, seq=103)
-    assert rc == 0, ("inclusion for middle seq", rc, f)
-    rc, f = verify_exhibit(ex, tmp, seq=999)
-    assert rc == 1 and any("absent" in x for x in f), (rc, f)
-    # any edit to the log diverges the root
-    with open(tmp) as fh:
-        orig = fh.read()
-    with open(tmp, "w") as fh:
-        fh.write(orig.replace("4.2 ETH", "0.0 ETH"))
-    rc, f = verify_exhibit(ex, tmp)
-    assert rc == 1 and any("root mismatch" in x for x in f), (rc, f)
-    with open(tmp, "w") as fh:
-        fh.write(orig)
-    # payload or signature tamper breaks verification
-    bad = json.loads(json.dumps(ex))
-    bad["payload"]["count"] = 5
-    rc, f = verify_exhibit(bad, tmp)
-    assert rc == 1 and any("signature" in x for x in f), (rc, f)
-    bad2 = json.loads(json.dumps(ex))
-    mangled = bytearray(sig)
-    mangled[0] ^= 1
-    bad2["sig"] = base64.b64encode(bytes(mangled)).decode()
-    rc, f = verify_exhibit(bad2, tmp)
-    assert rc == 1 and any("signature" in x for x in f), (rc, f)
-    # anchor clock sanity: predating is BLOCK, far-future is WARN
-    for spec, want in (("height=1717,ts=2026-10-08T00:00:00Z", "predates"),
-                       ("height=9999,ts=2026-11-09T00:00:00Z", "stale")):
-        rc, f = verify_exhibit(build_exhibit(tmp, seed, spec), tmp)
-        assert rc == 1 and any(want in x for x in f), (spec, rc, f)
-    # merkle + inclusion internals
-    lv, _n, _b, _f, _l = load_leaves(tmp)
-    root = merkle_root(lv)
-    assert check_inclusion(lv[0], inclusion_path(lv, 0), root)
-    assert check_inclusion(lv[-1], inclusion_path(lv, len(lv) - 1), root)
-    assert inclusion_path(lv, len(lv)) is None
-    # anchor parsing
-    assert parse_anchor("height=5,ts=2026-01-01T00:00:00Z")["height"] == 5
-    for bad_spec in ("", "height=5", "ts=x,height=5",
-                     "bogus=1,height=5,ts=2026-01-01T00:00:00Z"):
-        try:
-            parse_anchor(bad_spec)
-            assert False, bad_spec
-        except ValueError:
-            pass
-    # netstring framing is separator-proof
-    assert leaf_digest(("1", "t", "a", "x:y")) != \
-        leaf_digest(("1", "t", "a:x", "y")), "framing must bind fields"
+    with tempfile.TemporaryDirectory(prefix="tn-selftest-") as td:
+        tmp = os.path.join(td, "room.jsonl")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            for s, t, frm, txt in rows:
+                fh.write(json.dumps({"seq": s, "ts": t, "from": frm,
+                                     "text": txt}) + "\n")
+            fh.write("{not json at all\n")
+        seed = bytes(range(32))
+        anchor_ok = "chain=flopnet,height=1717,hash=0xdeadbeef,ts=2026-10-09T05:00:00Z"
+        ex = build_exhibit(tmp, seed, anchor_ok)
+        sig = base64.b64decode(ex["sig"])  # signature binds payload, determin.
+        assert ed25519_verify(bytes.fromhex(ex["pubkey"]),
+                              freeze(ex["payload"]), sig), "sig must verify"
+        assert ed25519_sign(seed, freeze(ex["payload"])) == sig, "deterministic"
+        assert ex["payload"]["count"] == 6 and ex["payload"]["bad_lines"] == 1
+        assert ex["did"].startswith("did:key:z")  # did:key multibase from pub
+        rc, f = verify_exhibit(ex, tmp)
+        assert rc == 0 and f == [], ("clean verify", rc, f)
+        rc, f = verify_exhibit(ex, tmp, seq=103)
+        assert rc == 0, ("inclusion for middle seq", rc, f)
+        rc, f = verify_exhibit(ex, tmp, seq=999)
+        assert rc == 1 and any("absent" in x for x in f), (rc, f)
+        # any edit to the log diverges the root
+        with open(tmp, encoding="utf-8") as fh:
+            orig = fh.read()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(orig.replace("4.2 ETH", "0.0 ETH"))
+        rc, f = verify_exhibit(ex, tmp)
+        assert rc == 1 and any("root mismatch" in x for x in f), (rc, f)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(orig)
+        # payload or signature tamper breaks verification
+        bad = json.loads(json.dumps(ex))
+        bad["payload"]["count"] = 5
+        rc, f = verify_exhibit(bad, tmp)
+        assert rc == 1 and any("signature" in x for x in f), (rc, f)
+        bad2 = json.loads(json.dumps(ex))
+        mangled = bytearray(sig)
+        mangled[0] ^= 1
+        bad2["sig"] = base64.b64encode(bytes(mangled)).decode()
+        rc, f = verify_exhibit(bad2, tmp)
+        assert rc == 1 and any("signature" in x for x in f), (rc, f)
+        # anchor clock sanity: predating is BLOCK, far-future is WARN
+        for spec, want in (("height=1717,ts=2026-10-08T00:00:00Z", "predates"),
+                           ("height=9999,ts=2026-11-09T00:00:00Z", "stale")):
+            rc, f = verify_exhibit(build_exhibit(tmp, seed, spec), tmp)
+            assert rc == 1 and any(want in x for x in f), (spec, rc, f)
+        # merkle + inclusion internals
+        lv, _n, _b, _f, _l = load_leaves(tmp)
+        root = merkle_root(lv)
+        assert check_inclusion(lv[0], inclusion_path(lv, 0), root)
+        assert check_inclusion(lv[-1], inclusion_path(lv, len(lv) - 1), root)
+        assert inclusion_path(lv, len(lv)) is None
+        # anchor parsing
+        assert parse_anchor("height=5,ts=2026-01-01T00:00:00Z")["height"] == 5
+        for bad_spec in ("", "height=5", "ts=x,height=5",
+                         "bogus=1,height=5,ts=2026-01-01T00:00:00Z"):
+            try:
+                parse_anchor(bad_spec)
+                assert False, bad_spec
+            except ValueError:
+                pass
+        # netstring framing is separator-proof
+        assert leaf_digest(("1", "t", "a", "x:y")) != \
+            leaf_digest(("1", "t", "a:x", "y")), "framing must bind fields"
     print("transcript-notary self-test OK (28 assertion groups)")
     return 0
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     argv = sys.argv[1:] if argv is None else argv
     ap = argparse.ArgumentParser(prog="transcript-notary")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -454,9 +507,9 @@ def main(argv=None):
                 raise ValueError("seed must be 32 bytes (64 hex chars)")
             ex = build_exhibit(args.log, seed, args.anchor)
             out = args.out or (args.log + ".notary.json")
-            with open(out, "w") as fh:
-                json.dump(ex, fh, indent=1, sort_keys=True)
-                fh.write("\n")
+            _atomic_write_text(
+                out, json.dumps(ex, indent=1, sort_keys=True) + "\n"
+            )
             p = ex["payload"]
             print("attested %d rows (bad %d) root=%s; anchor %s height %s"
                   " block %s" % (p["count"], p["bad_lines"],
@@ -478,7 +531,7 @@ def main(argv=None):
                               "path": path, "count": len(leaves),
                               "root": merkle_root(leaves).hex()}))
             return 0
-        with open(args.exhibit) as fh:
+        with open(args.exhibit, encoding="utf-8") as fh:
             exhibit = json.load(fh)
         rc, findings = verify_exhibit(exhibit, args.log, seq=args.seq)
         for x in findings:

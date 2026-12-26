@@ -98,13 +98,12 @@ def audit(records):
     seen = {}       # (sep, joined payload) -> list of (id, tuple(fields))
     sigmap = {}     # sig -> first (id, payload) that used it
     payload_ctx = {}  # (sep, joined payload) -> {context: first id}
-    bad = 0
 
     for rec in records:
         if not valid(rec):
-            bad += 1
+            rec_id = str(rec.get("id", "?")) if isinstance(rec, dict) else "?"
             findings.append((WARN, "bad-record",
-                             [str(rec.get("id", "?"))],
+                             [rec_id],
                              "envelope lacks fields/sep/sig shape"))
             continue
         (rid, sep, fields) = (rec.get("id", "?"), rec["sep"], rec["fields"])
@@ -156,8 +155,6 @@ def audit(records):
                              "separator rebinds the signature"
                              % len(fields)))
 
-    if bad:
-        pass  # bad-record rows already carry the count via repetition
     board = {}
     for sev, rule, _, _ in findings:
         board[rule] = board.get(rule, 0) + 1
@@ -304,30 +301,32 @@ def self_test():
     assert bad and bad[0][1] == "bad-record", bad
 
     # end-to-end CLI on a synthetic capture: rc 0 clean, 1 findings, 2 IO
-    def write_tmp(lines):
-        path = tempfile.mktemp(suffix=".jsonl")
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(lines) + "\n")
-        return path
+    with tempfile.TemporaryDirectory(prefix="concat-sig-") as td:
+        def write_tmp(name, lines):
+            path = os.path.join(td, name)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+            return path
 
-    clean = write_tmp(['{"id":"n1","sep":".","fields":["a","b"],'
-                       '"sig":"s1","framing":"len-prefix","domain":"d"}'])
-    dirty = write_tmp(['{"id":"m1","sep":"|","fields":["x","y|z"],'
-                       '"sig":"s1"}',
-                       'not json at all'])
-    quiet = io.StringIO()
-    with contextlib.redirect_stdout(quiet):
-        rc_clean = main([clean])
-        rc_dirty = main([dirty])
-    assert rc_clean == 0, rc_clean
-    assert rc_dirty == 1, rc_dirty
-    assert main([dirty + ".missing"]) == 2
-    # determinism: identical input, identical findings twice
-    recs_dirty = [r for _, r in read_records(dirty)
-                  if not (isinstance(r, dict) and r.get("__malformed__"))]
-    assert audit(recs_dirty)[0] == audit(recs_dirty)[0]
-    for p in (clean, dirty):
-        os.unlink(p)
+        clean = write_tmp("clean.jsonl", [
+            '{"id":"n1","sep":".","fields":["a","b"],'
+            '"sig":"s1","framing":"len-prefix","domain":"d"}'
+        ])
+        dirty = write_tmp("dirty.jsonl", [
+            '{"id":"m1","sep":"|","fields":["x","y|z"],"sig":"s1"}',
+            'not json at all',
+        ])
+        quiet = io.StringIO()
+        with contextlib.redirect_stdout(quiet):
+            rc_clean = main([clean])
+            rc_dirty = main([dirty])
+        assert rc_clean == 0, rc_clean
+        assert rc_dirty == 1, rc_dirty
+        assert main([dirty + ".missing"]) == 2
+        # determinism: identical input, identical findings twice
+        recs_dirty = [r for _, r in read_records(dirty)
+                      if not (isinstance(r, dict) and r.get("__malformed__"))]
+        assert audit(recs_dirty)[0] == audit(recs_dirty)[0]
     print("concat-sig-malleability-audit self-test OK")
 
 

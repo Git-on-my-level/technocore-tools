@@ -326,7 +326,18 @@ def render(findings):
     return counts
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="Timing-safe comparison audit: static secret-"
                     "comparison scan + latency variance side-channel check")
@@ -357,7 +368,7 @@ def _sev_kinds(finds, sev):
 def _tf(content, suffix):
     """Write content to a temp file; return its path (self-test helper)."""
     import tempfile
-    fh = tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False)
+    fh = tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False, encoding="utf-8")
     fh.write(content)
     fh.close()
     return fh.name

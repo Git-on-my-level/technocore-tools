@@ -92,6 +92,13 @@ def load_gitmodules(root):
     return out, False
 
 
+def _within_root(root, candidate):
+    try:
+        return os.path.commonpath([root, candidate]) == root
+    except ValueError:
+        return False
+
+
 def walk_repo(root, max_files=200000):
     """-> (files, gitlinks, escapes) — repo-relative paths, submodule
     dirs (contain .git), symlinks escaping the root."""
@@ -108,7 +115,7 @@ def walk_repo(root, max_files=200000):
             full = os.path.join(dirpath, name)
             if os.path.islink(full):
                 tgt = os.path.realpath(full)
-                if not tgt.startswith(root + os.sep) and tgt != root:
+                if not _within_root(root, tgt):
                     escapes.append(os.path.normpath(
                         os.path.join(rel, name)))
         for f in filenames:
@@ -148,6 +155,7 @@ def analyze(root, opts=None):
             ".gitmodules does not parse as INI")
 
     vis = {}
+    real_root = os.path.realpath(root)
     for path, url in sorted(mods.items()):
         v = url_visibility(url)
         vis[v] = vis.get(v, 0) + 1
@@ -156,7 +164,12 @@ def analyze(root, opts=None):
                 "WARN" if v != "local-url" else "INFO",
                 f"submodule '{path}' url is {v}: {url[:60] or '(none)'}",
                 submodule=path, url=url[:80])
-        if not os.path.isdir(os.path.join(root, path)):
+        sub_full = os.path.join(real_root, path)
+        if os.path.isabs(path) or not _within_root(real_root, os.path.realpath(sub_full)):
+            add("path-escape", "WARN",
+                f".gitmodules path '{path}' escapes the repo root",
+                path=path, submodule=path)
+        elif not os.path.isdir(sub_full):
             add("dangling-entry", "WARN",
                 f".gitmodules declares '{path}' but no checkout exists",
                 submodule=path)
@@ -237,7 +250,11 @@ def main(argv=None):
     if not os.path.isdir(args.repo):
         print(f"error: {args.repo} is not a directory", file=sys.stderr)
         return 2
-    findings, board = analyze(args.repo, vars(args))
+    try:
+        findings, board = analyze(args.repo, vars(args))
+    except re.error as exc:
+        print(f"error: invalid --crypto-re: {exc}", file=sys.stderr)
+        return 2
     if args.json:
         print(json.dumps({"findings": findings, "board": board},
                          ensure_ascii=False))
@@ -249,14 +266,16 @@ def main(argv=None):
 
 def self_test():
     import io
-    import os
     import shutil
     import tempfile
     from contextlib import redirect_stdout
 
+    created = []
+
     def build(tree, gitmodules=None):
         """tree: {relpath: 'file content' or None(dir) or 'LINK:target'}"""
         d = tempfile.mkdtemp()
+        created.append(d)
         for rel, content in tree.items():
             p = os.path.join(d, rel)
             os.makedirs(os.path.dirname(p), exist_ok=True)
@@ -265,10 +284,10 @@ def self_test():
             elif isinstance(content, str) and content.startswith("LINK:"):
                 os.symlink(content[5:], p)
             else:
-                with open(p, "w") as fh:
+                with open(p, "w", encoding="utf-8") as fh:
                     fh.write(content or "x")
         if gitmodules is not None:
-            with open(os.path.join(d, ".gitmodules"), "w") as fh:
+            with open(os.path.join(d, ".gitmodules"), "w", encoding="utf-8") as fh:
                 fh.write(gitmodules)
         return d
 
@@ -284,118 +303,123 @@ def self_test():
     def kinds(finds):
         return sorted({f["kind"] for f in finds})
 
-    # 1) clean public repo: no submodules, crypto visible -> silent
-    d = build({"src/main.py": "x", "src/ed25519_keys.py": "k"})
-    findings, board = analyze(d)
-    assert findings == [], findings
-    assert board["crypto_total"] == 1 \
-        and board["crypto_in_submodules"] == 0
-    rc, out = run(d)
-    assert rc == 0 and "findings: 0" in out, (rc, out)
+    try:
+        # 1) clean public repo: no submodules, crypto visible -> silent
+        d = build({"src/main.py": "x", "src/ed25519_keys.py": "k"})
+        findings, board = analyze(d)
+        assert findings == [], findings
+        assert board["crypto_total"] == 1 \
+            and board["crypto_in_submodules"] == 0
+        rc, out = run(d)
+        assert rc == 0 and "findings: 0" in out, (rc, out)
 
-    # 2) crypto inside a private-ssh submodule -> BLOCK
-    d = build({"vendor/crypto": None,
-               "vendor/crypto/wallet_seed.py": "s",
-               "vendor/crypto/.git": "gitdir: ../../.git/modules/x"},
-              gitmodules=GM.format("git@corp-gitea:sec/crypto.git"))
-    findings, board = analyze(d)
-    f = next(x for x in findings if x["kind"] == "crypto-in-private")
-    assert f["severity"] == "BLOCK" \
-        and f["path"] == os.path.join("vendor/crypto", "wallet_seed.py")
-    assert board["crypto_total"] == 1 and board["unauditable_share"] == 1.0
-    assert "url-private-ssh" in kinds(findings), findings
-    rc, out = run(d)
-    assert rc == 1 and "100% unauditable" in out, out
+        # 2) crypto inside a private-ssh submodule -> BLOCK
+        d = build({"vendor/crypto": None,
+                   "vendor/crypto/wallet_seed.py": "s",
+                   "vendor/crypto/.git": "gitdir: ../../.git/modules/x"},
+                  gitmodules=GM.format("git@corp-gitea:sec/crypto.git"))
+        findings, board = analyze(d)
+        f = next(x for x in findings if x["kind"] == "crypto-in-private")
+        assert f["severity"] == "BLOCK" \
+            and f["path"] == os.path.join("vendor/crypto", "wallet_seed.py")
+        assert board["crypto_total"] == 1 and board["unauditable_share"] == 1.0
+        assert "url-private-ssh" in kinds(findings), findings
+        rc, out = run(d)
+        assert rc == 1 and "100% unauditable" in out, out
 
-    # 3) URL classification: local, file://, unknown host, no url
-    assert url_visibility("git@example.com:x/y.git") == "private-ssh"
-    assert url_visibility("ssh://h/x") == "private-ssh"
-    assert url_visibility("file:///srv/x") == "local-url"
-    assert url_visibility("../sibling") == "local-url"
-    assert url_visibility("https://github.com/a/b") == "public"
-    assert url_visibility("https://gitlab.com/a/b") == "public"
-    assert url_visibility("https://gitea.corp/a/b") == "unknown-host"
-    assert url_visibility("") == "no-url"
-    assert url_visibility(None) == "no-url"
+        # 3) URL classification: local, file://, unknown host, no url
+        assert url_visibility("git@example.com:x/y.git") == "private-ssh"
+        assert url_visibility("ssh://h/x") == "private-ssh"
+        assert url_visibility("file:///srv/x") == "local-url"
+        assert url_visibility("../sibling") == "local-url"
+        assert url_visibility("https://github.com/a/b") == "public"
+        assert url_visibility("https://gitlab.com/a/b") == "public"
+        assert url_visibility("https://gitea.corp/a/b") == "unknown-host"
+        assert url_visibility("") == "no-url"
+        assert url_visibility(None) == "no-url"
 
-    # 4) crypto in a PUBLIC submodule flags only the url- nothing (clean)
-    d = build({"vendor/crypto": None,
-               "vendor/crypto/sig_verify.py": "v",
-               "vendor/crypto/.git": "gitdir: x"},
-              gitmodules=GM.format("https://github.com/a/b"))
-    got = analyze(d)[0]
-    assert "crypto-in-private" not in kinds(got), got
+        # 4) crypto in a PUBLIC submodule flags only the url- nothing (clean)
+        d = build({"vendor/crypto": None,
+                   "vendor/crypto/sig_verify.py": "v",
+                   "vendor/crypto/.git": "gitdir: x"},
+                  gitmodules=GM.format("https://github.com/a/b"))
+        got = analyze(d)[0]
+        assert "crypto-in-private" not in kinds(got), got
 
-    # 5) unregistered gitlink (no .gitmodules at all)
-    d = build({"third_party/lib": None, "third_party/lib/.git": "g",
-               "third_party/lib/code.py": "c"})
-    got = analyze(d)[0]
-    f = next(x for x in got if x["kind"] == "unregistered-submodule")
-    assert f["submodule"] == os.path.join("third_party", "lib"), f
+        # 5) unregistered gitlink (no .gitmodules at all)
+        d = build({"third_party/lib": None, "third_party/lib/.git": "g",
+                   "third_party/lib/code.py": "c"})
+        got = analyze(d)[0]
+        f = next(x for x in got if x["kind"] == "unregistered-submodule")
+        assert f["submodule"] == os.path.join("third_party", "lib"), f
 
-    # 6) dangling .gitmodules entry (declared, not checked out)
-    d = build({"README.md": "r"}, gitmodules=GM.format(
-        "https://github.com/a/b"))
-    got = analyze(d)[0]
-    assert "dangling-entry" in kinds(got), got
+        # 6) dangling .gitmodules entry (declared, not checked out)
+        d = build({"README.md": "r"}, gitmodules=GM.format(
+            "https://github.com/a/b"))
+        got = analyze(d)[0]
+        assert "dangling-entry" in kinds(got), got
 
-    # 7) symlink inside a submodule escaping the repo root
-    outer = tempfile.mkdtemp()
-    target = os.path.join(outer, "outside.txt")
-    open(target, "w").close()
-    d = build({"vendor/crypto": None,
-               "vendor/crypto/.git": "g",
-               "vendor/crypto/secrets": "LINK:" + target},
-              gitmodules=GM.format("https://github.com/a/b"))
-    got = analyze(d)[0]
-    f = next(x for x in got if x["kind"] == "path-escape")
-    assert f["path"].startswith("vendor"), f
-    shutil.rmtree(outer)
+        # 7) symlink inside a submodule escaping the repo root
+        outer = tempfile.mkdtemp()
+        created.append(outer)
+        target = os.path.join(outer, "outside.txt")
+        with open(target, "w", encoding="utf-8"):
+            pass
+        d = build({"vendor/crypto": None,
+                   "vendor/crypto/.git": "g",
+                   "vendor/crypto/secrets": "LINK:" + target},
+                  gitmodules=GM.format("https://github.com/a/b"))
+        got = analyze(d)[0]
+        f = next(x for x in got if x["kind"] == "path-escape")
+        assert f["path"].startswith("vendor"), f
 
-    # 8) custom --crypto-re narrows what counts as critical
-    d = build({"vendor/crypto": None,
-               "vendor/crypto/.git": "g",
-               "vendor/crypto/notes.md": "n",
-               "vendor/crypto/privkey.pem": "p"},
-              gitmodules=GM.format("git@h:x/y"))
-    findings, board = analyze(d, dict(crypto_re=r"privkey"))
-    assert board["crypto_total"] == 1 \
-        and "crypto-in-private" in kinds(findings)
+        # 8) custom --crypto-re narrows what counts as critical
+        d = build({"vendor/crypto": None,
+                   "vendor/crypto/.git": "g",
+                   "vendor/crypto/notes.md": "n",
+                   "vendor/crypto/privkey.pem": "p"},
+                  gitmodules=GM.format("git@h:x/y"))
+        findings, board = analyze(d, dict(crypto_re=r"privkey"))
+        assert board["crypto_total"] == 1 \
+            and "crypto-in-private" in kinds(findings)
 
-    # 9) unparsable .gitmodules surfaces
-    d = build({"a.py": "x"}, gitmodules="[[[not ini")
-    assert "gitmodules-unparsable" in kinds(analyze(d)[0])
+        # 9) unparsable .gitmodules surfaces
+        d = build({"a.py": "x"}, gitmodules="[[[not ini")
+        assert "gitmodules-unparsable" in kinds(analyze(d)[0])
 
-    # 10) board visibility counts aggregate per class
-    d = build({"vendor/a": None, "vendor/a/.git": "g",
-               "vendor/b": None, "vendor/b/.git": "g"},
-              gitmodules=('[submodule "vendor/a"]\n\tpath = vendor/a\n'
-                          "\turl = git@h:x\n"
-                          '[submodule "vendor/b"]\n\tpath = vendor/b\n'
-                          "\turl = https://github.com/u/b\n"))
-    board = analyze(d)[1]
-    assert board["visibility"] == {"private-ssh": 1, "public": 1} \
-        and board["submodules"] == 2, board
+        # 10) board visibility counts aggregate per class
+        d = build({"vendor/a": None, "vendor/a/.git": "g",
+                   "vendor/b": None, "vendor/b/.git": "g"},
+                  gitmodules=('[submodule "vendor/a"]\n\tpath = vendor/a\n'
+                              "\turl = git@h:x\n"
+                              '[submodule "vendor/b"]\n\tpath = vendor/b\n'
+                              "\turl = https://github.com/u/b\n"))
+        board = analyze(d)[1]
+        assert board["visibility"] == {"private-ssh": 1, "public": 1} \
+            and board["submodules"] == 2, board
 
-    # 11) CLI rc 2 on missing dir; --json shape
-    assert main(["/nonexistent-repo-dir"]) == 2
-    d = build({"vendor/crypto": None, "vendor/crypto/.git": "g",
-               "vendor/crypto/mnemonic_backup.py": "m"},
-              gitmodules=GM.format("git@h:x/y"))
-    rc, out = run(d, ["--json"])
-    doc = json.loads(out)
-    assert rc == 1 and doc["board"]["crypto_in_submodules"] == 1 \
-        and doc["findings"][0]["severity"] == "BLOCK"
+        # 11) CLI rc 2 on missing dir; --json shape
+        assert main(["/nonexistent-repo-dir"]) == 2
+        d = build({"vendor/crypto": None, "vendor/crypto/.git": "g",
+                   "vendor/crypto/mnemonic_backup.py": "m"},
+                  gitmodules=GM.format("git@h:x/y"))
+        rc, out = run(d, ["--json"])
+        doc = json.loads(out)
+        assert rc == 1 and doc["board"]["crypto_in_submodules"] == 1 \
+            and doc["findings"][0]["severity"] == "BLOCK"
 
-    # 12) crypto regex matches on basename only, not extension junk
-    assert CRYPTO_NAME.search("ED25519_PUBLIC.PEM")
-    assert not CRYPTO_NAME.search("readme.md")
+        # 12) crypto regex matches on basename only, not extension junk
+        assert CRYPTO_NAME.search("ED25519_PUBLIC.PEM")
+        assert not CRYPTO_NAME.search("readme.md")
 
-    # 13) in_submodule() is prefix-safe (no sibling-dir false hit)
-    assert in_submodule("vendor/crypto-x/a.py",
-                        ["vendor/crypto"]) is None
-    assert in_submodule("vendor/crypto/a.py",
-                        ["vendor/crypto"]) == "vendor/crypto"
+        # 13) in_submodule() is prefix-safe (no sibling-dir false hit)
+        assert in_submodule("vendor/crypto-x/a.py",
+                            ["vendor/crypto"]) is None
+        assert in_submodule("vendor/crypto/a.py",
+                            ["vendor/crypto"]) == "vendor/crypto"
+    finally:
+        for d in created:
+            shutil.rmtree(d, ignore_errors=True)
 
     print("submodule-blindspot-audit self-test OK (13 groups: clean "
           "public repo, crypto-in-private BLOCK, url classes, public "

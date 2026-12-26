@@ -435,7 +435,18 @@ def self_test():
     print("OK snippet-audit self-test")
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="Audit a pasted Python snippet: concrete bug list "
                     "+ hardened version")
@@ -455,7 +466,7 @@ def main(argv=None):
         src = args.snippet
     elif args.file:
         try:
-            with open(args.file, "r", errors="replace") as fh:
+            with open(args.file, "r", errors="replace", encoding="utf-8") as fh:
                 src = fh.read()
         except OSError as exc:
             print("cannot read %s: %s" % (args.file, exc), file=sys.stderr)

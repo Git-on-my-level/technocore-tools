@@ -34,6 +34,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 import urllib.request
 
 BASE = os.environ.get("FLOP_BASE", "https://technocore.chat")
@@ -93,10 +94,11 @@ def is_substantive(text):
 
 def fetch_room(room):
     """One head page from the room ring; returns list of message dicts."""
-    url = f"{BASE}/r/{room}?format=json&since=0"
+    url = f"{BASE}/r/{urllib.parse.quote(room, safe='')}?format=json&since=0"
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=40) as r:
-        return json.loads(r.read()).get("messages", [])
+        data = json.loads(r.read())
+    return data.get("messages", []) if isinstance(data, dict) else []
 
 
 def summarize(room, lines):
@@ -162,7 +164,18 @@ def self_test():
     print("OK: 13/13 self-test assertions pass")
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main():
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(add_help=True)
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--rooms", help="comma-separated room names, live census")

@@ -64,7 +64,7 @@ def entry_hash(rec):
 
 def read_jsonl(path):
     """Yield (lineno, rec-or-None) for each JSONL line."""
-    with open(path, "r", errors="replace") as fh:
+    with open(path, "r", errors="replace", encoding="utf-8") as fh:
         for n, line in enumerate(fh, 1):
             line = line.strip()
             if not line:
@@ -198,10 +198,18 @@ def main(argv=None):
 
 def self_test():
     import os
+    import shutil
     import tempfile
     tmp = tempfile.mkdtemp(prefix="tnrepl-")
     pri = os.path.join(tmp, "primary.jsonl")
     rep = os.path.join(tmp, "replica.jsonl")
+    try:
+        _run_self_test(pri, rep)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_self_test(pri, rep):
 
     def ev(seq, ts, event="reserve", payload=None, testnet=None):
         rec = {"seq": seq, "ts": ts, "event": event,
@@ -224,10 +232,10 @@ def self_test():
         "payload changes must change the hash"
 
     # clean replication of five entries
-    with open(pri, "w") as fh:
+    with open(pri, "w", encoding="utf-8") as fh:
         for i in range(5):
             fh.write(ev(i, f"2026-11-23T09:0{i}:00Z") + "\n")
-    with open(rep, "w") as fh:
+    with open(rep, "w", encoding="utf-8") as fh:
         for i in range(5):
             fh.write(ev(i, f"2026-11-23T09:0{i}:01Z",
                         testnet=True) + "\n")
@@ -235,7 +243,7 @@ def self_test():
     assert rc == 0, "full replication with 1s skew is clean"
 
     # drop seq 3 on the replica -> missing FAIL, fraction 4/5
-    with open(rep, "w") as fh:
+    with open(rep, "w", encoding="utf-8") as fh:
         for i in (0, 1, 2, 4):
             fh.write(ev(i, f"2026-11-23T09:0{i}:01Z",
                         testnet=True) + "\n")
@@ -248,7 +256,7 @@ def self_test():
     assert abs(s["fraction"] - 0.8) < 1e-9, s
 
     # divergent payload for seq 1 -> content-divergence
-    with open(rep, "w") as fh:
+    with open(rep, "w", encoding="utf-8") as fh:
         fh.write(ev(0, "2026-11-23T09:00:01Z", testnet=True) + "\n")
         fh.write(ev(1, "2026-11-23T09:01:01Z", payload={"kb": 999},
                     testnet=True) + "\n")
@@ -259,7 +267,7 @@ def self_test():
     assert rc == 1, "divergent replica content is a finding"
 
     # extra seq on the replica that primary never issued
-    with open(rep, "w") as fh:
+    with open(rep, "w", encoding="utf-8") as fh:
         for i in range(6):
             fh.write(ev(i, f"2026-11-23T09:0{i}:01Z",
                         testnet=True) + "\n")
@@ -268,7 +276,7 @@ def self_test():
     assert any(c == "extra-on-replica" and "5" in w for _, c, w in f), f
 
     # big skew -> ts-skew WARN; max_skew raised -> clean
-    with open(rep, "w") as fh:
+    with open(rep, "w", encoding="utf-8") as fh:
         for i in range(5):
             fh.write(ev(i, f"2026-11-23T1{i}:0{1}:00Z",
                         testnet=True) + "\n")
@@ -278,7 +286,7 @@ def self_test():
     assert rc == 0, "large tolerance absorbs the drift"
 
     # wrong network tag -> WARN; named testnet accepted
-    with open(rep, "w") as fh:
+    with open(rep, "w", encoding="utf-8") as fh:
         for i in range(5):
             fh.write(ev(i, f"2026-11-23T09:0{i}:01Z",
                         testnet=False) + "\n")
@@ -286,7 +294,7 @@ def self_test():
     assert rc == 1, "replica rows tagged not-testnet must warn"
     rc = main([pri, rep, "--testnet-name", "false"])
     assert rc == 0, "explicit false-tag policy accepts them"
-    with open(rep, "w") as fh:
+    with open(rep, "w", encoding="utf-8") as fh:
         for i in range(5):
             fh.write(ev(i, f"2026-11-23T09:0{i}:01Z",
                         testnet="barnacle-testnet") + "\n")
@@ -295,7 +303,7 @@ def self_test():
     rc = main([pri, rep])
     assert rc == 1, "string tag against default-true policy warns"
 
-    with open(rep, "w") as fh:
+    with open(rep, "w", encoding="utf-8") as fh:
         for i in range(5):
             fh.write(ev(i, f"2026-11-23T09:0{i}:01Z",
                         testnet=True) + "\n")
@@ -310,7 +318,7 @@ def self_test():
     assert rc == 2, "bad --since is usage"
 
     # replica delivered out of order -> WARN
-    with open(rep, "w") as fh:
+    with open(rep, "w", encoding="utf-8") as fh:
         for i in (4, 3, 2, 1, 0):
             fh.write(ev(i, f"2026-11-23T09:0{i}:01Z",
                         testnet=True) + "\n")
@@ -321,9 +329,9 @@ def self_test():
     assert any(c == "replica-reorder" for _, c, _ in side_f + f), side_f + f
 
     # malformed lines on both sides
-    with open(pri, "w") as fh:
+    with open(pri, "w", encoding="utf-8") as fh:
         fh.write(ev(0, "2026-11-23T09:00:00Z") + "\n{oops\n")
-    with open(rep, "w") as fh:
+    with open(rep, "w", encoding="utf-8") as fh:
         fh.write("{junk\n")
     rc = main([pri, rep])
     assert rc == 1, "malformed lines are findings"

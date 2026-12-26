@@ -436,13 +436,13 @@ def self_test():
     assert decode_did(did)[1] == key, "round-trip identity"
 
     # CLI contract: rc0 clean / rc1 findings / rc2 unreadable; --json shape
-    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as fh:
         for ev in good:
             fh.write(json.dumps(ev) + "\n")
         path = fh.name
     try:
         assert main([path]) == 0, "clean capture must rc0"
-        with open(path, "a") as fh:
+        with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(mk("c1", "rotate", did, None, 9, GENESIS)) + "\n")
         assert main([path]) == 1, "findings must rc1"
         import io as _io

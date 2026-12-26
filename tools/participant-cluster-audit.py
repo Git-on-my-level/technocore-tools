@@ -104,7 +104,7 @@ def load_jsonl(path):
     if path == "-":
         lines = sys.stdin.readlines()
     else:
-        with open(path, "r", errors="replace") as fh:
+        with open(path, "r", errors="replace", encoding="utf-8") as fh:
             lines = fh.readlines()
     for line in lines:
         line = line.strip()
@@ -315,7 +315,7 @@ def self_test():
 
     def fixture(rows):
         fh = tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                          delete=False)
+                                          delete=False, encoding="utf-8")
         for r in rows:
             fh.write((json.dumps(r) if isinstance(r, dict) else r) + "\n")
         fh.close()

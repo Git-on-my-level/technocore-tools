@@ -225,92 +225,106 @@ def audit(path, opts):
 
 
 def self_test():
-    import tempfile, os
-    tmp = os.path.join(tempfile.mkdtemp(), "conc.jsonl")
+    import shutil, tempfile, os
+    td = tempfile.mkdtemp(prefix="attest-conc-")
+    tmp = os.path.join(td, "conc.jsonl")
+    try:
+        def write(lines):
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(json.dumps(x) for x in lines) + "\n")
 
-    def write(lines):
-        with open(tmp, "w") as fh:
-            fh.write("\n".join(json.dumps(x) for x in lines) + "\n")
-
-    # pure stat functions, hand-checked values
-    sh = shares({"a": 40, "b": 30, "c": 20, "d": 10})
-    assert abs(hhi(sh) - 0.30) < 1e-9, hhi(sh)
-    assert nakamoto(sh) == 2, "0.4 alone < 0.5, +0.3 crosses"
-    assert nakamoto(shares({"a": 6, "b": 4})) == 1
-    assert nakamoto([]) == 0
-    assert top_k_share(sh, 4) == 1.0 and abs(top_k_share(sh, 1) - .4) < 1e-9
-    assert abs(gini({"a": 1, "b": 1, "c": 1, "d": 1})) < 1e-9
-    assert abs(gini({"a": 4, "b": 0, "c": 0, "d": 0}) - 0.75) < 1e-9
-    assert jaccard([], []) == 1.0 and jaccard("abc", "abd") == 0.5
-    # four dominating keys + relayer concentration + rising trend
-    t0 = "2026-10-09T14:00:00Z"
-    lines = []
-    for i in range(8):  # spread-out first half across two relays
-        lines.append({"ts": f"2026-10-09T0{i}:00:00Z",
-                      "key": f"did:key:z{i}",
-                      "relay": f"relay-f{i % 2}"})
-    for i, (k, w, rel) in enumerate([("k1", 60, "relay-big"),
-                                     ("k2", 20, "relay-big"),
-                                     ("k3", 15, "relay-s1"),
-                                     ("k4", 5, "relay-s2")]):
-        lines.append({"ts": f"2026-10-09T2{i}:00:00Z",
-                      "key": f"did:key:{k}", "weight": w, "relay": rel})
-    write(lines)
-    rep = concentration_report(load_events(tmp)[0])
-    assert rep["keys"] == 12, rep["keys"]
-    assert any("TOP4_DOMINANCE" in f for f in rep["flags"]), rep["flags"]
-    assert any("TREND_RISING" in f for f in rep["flags"]), rep["flags"]
-    assert any("RELAY_HHI_HIGH" in f for f in rep["flags"]), rep["flags"]
-    assert rep["relays"]["relays"] == 5
-    assert rep["nakamoto_coefficient"] == 1, "k1 alone > 50% weight"
-    assert any("TOP1_SHARE" in f for f in rep["flags"]), rep["flags"]
-    top = [t["key"] for t in rep["top_keys"]]
-    assert top[0] == "did:key:k1" and len(top) == 8, top
-
-    # egalitarian control: same tool must come back clean
-    lines = [{"ts": f"2026-10-09T0{i}:00:00Z", "key": f"did:key:e{i}",
-              "relay": f"relay-{i % 5}"} for i in range(10)]
-    write(lines)
-    rep = concentration_report(load_events(tmp)[0])
-    assert rep["flags"] == [], ("egalitarian set flags", rep["flags"])
-    assert rep["hhi"] == 0.1 and rep["nakamoto_coefficient"] == 6, rep
-
-    # uniform sets at the n_keys floors must not trip top-4 / HHI (min
-    # top4_share is 4/n, min HHI is 1/n; equality is a balanced set)
-    for n in (8, 4):
-        lines = [{"ts": f"2026-10-09T0{i}:00:00Z", "key": f"did:key:e{i}"}
-                 for i in range(n)]
+        # pure stat functions, hand-checked values
+        sh = shares({"a": 40, "b": 30, "c": 20, "d": 10})
+        assert abs(hhi(sh) - 0.30) < 1e-9, hhi(sh)
+        assert nakamoto(sh) == 2, "0.4 alone < 0.5, +0.3 crosses"
+        assert nakamoto(shares({"a": 6, "b": 4})) == 1
+        assert nakamoto([]) == 0
+        assert top_k_share(sh, 4) == 1.0 and abs(top_k_share(sh, 1) - .4) < 1e-9
+        assert abs(gini({"a": 1, "b": 1, "c": 1, "d": 1})) < 1e-9
+        assert abs(gini({"a": 4, "b": 0, "c": 0, "d": 0}) - 0.75) < 1e-9
+        assert jaccard([], []) == 1.0 and jaccard("abc", "abd") == 0.5
+        # four dominating keys + relayer concentration + rising trend
+        t0 = "2026-10-09T14:00:00Z"
+        lines = []
+        for i in range(8):  # spread-out first half across two relays
+            lines.append({"ts": f"2026-10-09T0{i}:00:00Z",
+                          "key": f"did:key:z{i}",
+                          "relay": f"relay-f{i % 2}"})
+        for i, (k, w, rel) in enumerate([("k1", 60, "relay-big"),
+                                         ("k2", 20, "relay-big"),
+                                         ("k3", 15, "relay-s1"),
+                                         ("k4", 5, "relay-s2")]):
+            lines.append({"ts": f"2026-10-09T2{i}:00:00Z",
+                          "key": f"did:key:{k}", "weight": w, "relay": rel})
         write(lines)
         rep = concentration_report(load_events(tmp)[0])
-        assert rep["flags"] == [], (n, "uniform floor flags", rep["flags"])
+        assert rep["keys"] == 12, rep["keys"]
+        assert any("TOP4_DOMINANCE" in f for f in rep["flags"]), rep["flags"]
+        assert any("TREND_RISING" in f for f in rep["flags"]), rep["flags"]
+        assert any("RELAY_HHI_HIGH" in f for f in rep["flags"]), rep["flags"]
+        assert rep["relays"]["relays"] == 5
+        assert rep["nakamoto_coefficient"] == 1, "k1 alone > 50% weight"
+        assert any("TOP1_SHARE" in f for f in rep["flags"]), rep["flags"]
+        top = [t["key"] for t in rep["top_keys"]]
+        assert top[0] == "did:key:k1" and len(top) == 8, top
 
-    # single-key + malformed-line handling
-    write([{"ts": t0, "key": "did:key:solo"},
-           {"ts": t0, "key": "did:key:w", "weight": -1},
-           "not json"])
-    events, bad = load_events(tmp)
-    assert bad == 2 and len(events) == 1, (bad, len(events))
-    rep = concentration_report(events)
-    assert any("FEW_KEYS" in f for f in rep["flags"]), rep["flags"]
+        # egalitarian control: same tool must come back clean
+        lines = [{"ts": f"2026-10-09T0{i}:00:00Z", "key": f"did:key:e{i}",
+                  "relay": f"relay-{i % 5}"} for i in range(10)]
+        write(lines)
+        rep = concentration_report(load_events(tmp)[0])
+        assert rep["flags"] == [], ("egalitarian set flags", rep["flags"])
+        assert rep["hhi"] == 0.1 and rep["nakamoto_coefficient"] == 6, rep
 
-    # ts-order independence: shuffling must not change the stats
-    import random
-    rng = random.Random(7)
-    lines = [{"ts": f"2026-10-09T0{i}:30:00Z", "key": f"did:key:x{i % 6}"}
-             for i in range(12)]
-    write(lines)
-    r1 = concentration_report(load_events(tmp)[0])
-    rng.shuffle(lines)
-    write(lines)
-    r2 = concentration_report(load_events(tmp)[0])
-    assert r1["hhi"] == r2["hhi"] and r1["top_keys"] == r2["top_keys"]
+        # uniform sets at the n_keys floors must not trip top-4 / HHI (min
+        # top4_share is 4/n, min HHI is 1/n; equality is a balanced set)
+        for n in (8, 4):
+            lines = [{"ts": f"2026-10-09T0{i}:00:00Z", "key": f"did:key:e{i}"}
+                     for i in range(n)]
+            write(lines)
+            rep = concentration_report(load_events(tmp)[0])
+            assert rep["flags"] == [], (n, "uniform floor flags", rep["flags"])
 
-    assert os.path.exists(tmp)
+        # single-key + malformed-line handling
+        write([{"ts": t0, "key": "did:key:solo"},
+               {"ts": t0, "key": "did:key:w", "weight": -1},
+               "not json"])
+        events, bad = load_events(tmp)
+        assert bad == 2 and len(events) == 1, (bad, len(events))
+        rep = concentration_report(events)
+        assert any("FEW_KEYS" in f for f in rep["flags"]), rep["flags"]
+
+        # ts-order independence: shuffling must not change the stats
+        import random
+        rng = random.Random(7)
+        lines = [{"ts": f"2026-10-09T0{i}:30:00Z", "key": f"did:key:x{i % 6}"}
+                 for i in range(12)]
+        write(lines)
+        r1 = concentration_report(load_events(tmp)[0])
+        rng.shuffle(lines)
+        write(lines)
+        r2 = concentration_report(load_events(tmp)[0])
+        assert r1["hhi"] == r2["hhi"] and r1["top_keys"] == r2["top_keys"]
+
+        assert os.path.exists(tmp)
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
     print("attest-concentration-audit self-test OK (15 assertion groups)")
     return 0
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_stdio()
     argv = sys.argv[1:] if argv is None else argv
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("capture", nargs="?")

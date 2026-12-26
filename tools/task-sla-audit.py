@@ -54,7 +54,7 @@ def parse_ts(v):
 
 def load_records(path):
     """Yield (index, record-or-None) per line; None = malformed."""
-    with open(path, "r", errors="replace") as fh:
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
         for i, line in enumerate(fh):
             line = line.strip()
             if not line:
@@ -353,7 +353,7 @@ def self_test():
 
     def run(recs, extra=()):
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                         delete=False) as tf:
+                                         encoding="utf-8", delete=False) as tf:
             for rec in recs:
                 tf.write((rec if isinstance(rec, str) else json.dumps(rec))
                          + "\n")
@@ -526,6 +526,8 @@ def self_test():
     # malformed / ts-less / unknown-event lines
     junk = [(0, None), (1, _ev("not-a-time", event="done", task="X")),
             (2, _ev(5, event="dance-off", task="Y"))]
+    junk_findings, _ = analyze(junk)
+    assert set(_kinds(junk_findings)) == {"malformed-line", "unknown-event"}, junk_findings
     # ISO timestamps parse; completion arithmetic identical to epoch
     iso = [(0, _ev("2026-09-13T10:00:00Z", event="matched", task="I",
                    model="m", sla=1000)),

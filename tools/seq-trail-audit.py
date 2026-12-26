@@ -100,8 +100,8 @@ def load_views(paths):
         if label in labels:
             label = f"{base}#{labels[base]}"
         labels[base] = labels.get(base, 1) + 1
-        fh = sys.stdin if path == "-" else open(path, errors="replace")
-        with fh:
+        fh = sys.stdin if path == "-" else open(path, encoding="utf-8", errors="replace")
+        try:
             for line in fh:
                 line = line.strip()
                 if not line:
@@ -125,6 +125,9 @@ def load_views(paths):
                 recv = recv_field if isinstance(recv_field, str) \
                     and recv_field else label
                 views.setdefault(recv, []).append(rec)
+        finally:
+            if fh is not sys.stdin:
+                fh.close()
     return views, malformed
 
 
@@ -348,7 +351,7 @@ def self_test():
         try:
             for cap in caps:
                 with tempfile.NamedTemporaryFile(
-                        "w", suffix=".jsonl", delete=False) as tf:
+                        "w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
                     for rec in cap:
                         tf.write((rec if isinstance(rec, str)
                                   else json.dumps(rec)) + "\n")

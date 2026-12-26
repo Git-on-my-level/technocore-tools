@@ -130,13 +130,23 @@ def parse_line(raw):
            "nonce": obj.get("nonce"), "text": text if isinstance(text, str) else ""}
     return env, None
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def build_ledger(paths):
     """Stream capture lines -> ledger (envelopes, malformed, census)."""
     ledger = {"envs": [], "malformed": [], "signed": 0, "dids": set()}
     for path in paths:
         fh = sys.stdin if path == "-" else open(path, encoding="utf-8",
                                                 errors="replace")
-        with fh:
+        try:
             for raw in fh:
                 env, fault = parse_line(raw)
                 if fault is not None:
@@ -146,6 +156,9 @@ def build_ledger(paths):
                 ledger["dids"].add(env["from"])
                 if env["sig"] is not None:
                     ledger["signed"] += 1
+        finally:
+            if fh is not sys.stdin:
+                fh.close()
     return ledger
 
 def audit(ledger):
@@ -291,15 +304,19 @@ def self_test():
                      ('{"seq": 1}', "missing/non-str from")):
         ck(parse_line(raw)[1] == why, why)
 
+    created = []
+
     def write(rows):
         """rows of (seq, from, text, sig) -> capture path."""
-        tf = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False)
+        tf = tempfile.NamedTemporaryFile("w", suffix=".jsonl",
+                                         encoding="utf-8", delete=False)
         for seq, frm, text, s in rows:
             obj = {"seq": seq, "ts": "2026-09-09T09:07:16.236396Z",
                    "from": frm, "text": text, "nonce": seq,
                    **({"sig": s} if s is not None else {})}
             tf.write(json.dumps(obj) + "\n")
         tf.close()
+        created.append(tf.name)
         return tf.name
 
     def run(path, extra):
@@ -344,12 +361,13 @@ def self_test():
                                    (3, did, "three", sig)])])
         ck([f[0] for f in audit(led)] == ["sig-reuse", "sig-reuse"])
         # malformed: junk line counted as WARN, drives rc 1
-        tf = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False)
+        tf = tempfile.NamedTemporaryFile("w", suffix=".jsonl",
+                                         encoding="utf-8", delete=False)
+        created.append(tf.name)
         tf.write('{"seq": 1, "from": "%s", "text": "x"}\ngarbage\n' % did)
         tf.close()
         rc, out = run(tf.name, ["--json"])
         ck(rc == 1 and json.loads(out)["totals"] == {"malformed": 1})
-        os.unlink(tf.name)
         # --did filter + --top + human report rows
         fam = write([(1, did, "a", sig[:-1]),   # sig-shape
                      (2, did, "b did:key:%s" % alt, sig[1] + sig[0] + sig[2:]),
@@ -364,17 +382,22 @@ def self_test():
            and out.count("x did:key:") == 1
            and "WARN sig-shape 1x" in out and "rows (capped at" in out)
         # tamper sensitivity: one duplicated line flips rc 0 -> 1
-        tf = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False)
-        with open(clean) as src:
+        tf = tempfile.NamedTemporaryFile("w", suffix=".jsonl",
+                                         encoding="utf-8", delete=False)
+        created.append(tf.name)
+        with open(clean, encoding="utf-8") as src:
             tf.write(src.readline() * 2)
         tf.close()
         rc, out = run(tf.name, ["--json"])
         ck(rc == 1 and json.loads(out)["totals"] == {"sig-reuse": 1})
-        os.unlink(tf.name)
         # CLI contract: rc 2 on unreadable input
         ck(main(["/nonexistent-capture.jsonl"]) == 2)
     finally:
-        os.unlink(clean)
+        for p in created:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
     # direct module-function asserts (anti-tautology gate: must call
     # module fns directly, not only through the ck() wrapper)
     assert b58decode("StV1DL6CwTryKyV") == b"hello world"
@@ -383,6 +406,7 @@ def self_test():
     print("sig-surface-audit self-test OK (%d assertions)" % n[0])
 
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="Cryptographic-surface audit (sig/did:key shape, codec,"
                     " binding, reuse) of signed room captures")

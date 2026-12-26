@@ -65,7 +65,7 @@ BYLINE_RE = re.compile(r"(?:verified|confirmed|cleared|attested)\s+by\s+"
 def load_jsonl(path):
     """path -> (rows, malformed) — rows are dicts, others counted."""
     rows, bad = [], 0
-    with open(path, errors="replace") as fh:
+    with open(path, errors="replace", encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
             if not line:
@@ -280,7 +280,18 @@ def analyze(captures, boiler_min=5, max_age_days=1.0):
     return sorted(findings, key=_sorter), rollup, totals
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         prog="tee-attest-audit",
         description="TEE attestation-claim audit over room captures")
@@ -442,7 +453,7 @@ def self_test():
 
     # 11. malformed lines counted per capture set
     with tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                     delete=False) as fh:
+                                     delete=False, encoding="utf-8") as fh:
         fh.write('{"seq":1,"text":"(TEE Cleared) @ n1"}\n'
                  'not json\n{"seq":2}\n')
         p = fh.name
@@ -460,7 +471,7 @@ def self_test():
     # 13/14. CLI contract: rc 0 clean / 1 findings / 2 missing file, --json
     def run(rows, extra=()):
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                         delete=False) as fh:
+                                         delete=False, encoding="utf-8") as fh:
             fh.write("\n".join(json.dumps(r) for r in rows))
             path = fh.name
         try:

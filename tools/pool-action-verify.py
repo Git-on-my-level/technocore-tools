@@ -70,7 +70,7 @@ def target_matches(claim_target, event_target):
 
 def parse_jsonl(path):
     """Read a JSONL file; '-' means stdin. Returns (records, errors)."""
-    fh = sys.stdin if path == "-" else open(path, errors="replace")
+    fh = sys.stdin if path == "-" else open(path, encoding="utf-8", errors="replace")
     recs, errs = [], []
     try:
         for i, line in enumerate(fh, 1):
@@ -264,10 +264,10 @@ def self_test():
     try:
         cpath = os.path.join(root, "claims.jsonl")
         epath = os.path.join(root, "events.jsonl")
-        with open(cpath, "w") as fh:
+        with open(cpath, "w", encoding="utf-8") as fh:
             for c in claims:
                 fh.write(json.dumps(c) + "\n")
-        with open(epath, "w") as fh:
+        with open(epath, "w", encoding="utf-8") as fh:
             for e in events:
                 fh.write(json.dumps(e) + "\n")
         assert main(["--claims", cpath, "--events", epath]) == 1
@@ -277,12 +277,12 @@ def self_test():
         ok_e = [{"ts": 1002, "actor": "tooling", "action": "batched",
                  "target": "audit-log ethereum", "status": "ok"}]
         ok_e_path = os.path.join(root, "ok-events.jsonl")
-        with open(ok_e_path, "w") as fh:
+        with open(ok_e_path, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(ok_e[0]) + "\n")
         ok_c = [{"id": "only", "action": "batch",
                  "target": "ethereum audit-log", "ts": 1000}]
         ok_c_path = os.path.join(root, "ok-claims.jsonl")
-        with open(ok_c_path, "w") as fh:
+        with open(ok_c_path, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(ok_c[0]) + "\n")
         assert main(["--claims", ok_c_path, "--events",
                      ok_e_path]) == 0

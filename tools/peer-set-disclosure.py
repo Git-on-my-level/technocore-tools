@@ -164,11 +164,25 @@ def render(blocks, findings, errors, lead_secs):
     return "\n".join(lines)
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def run(opt):
     """Load capture, disclose, print, return the exit code."""
+    _configure_utf8_stdio()
     try:
-        lines = (sys.stdin.readlines() if opt.capture == "-"
-                 else open(opt.capture, errors="replace").readlines())
+        if opt.capture == "-":
+            lines = sys.stdin.readlines()
+        else:
+            with open(opt.capture, encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
     except OSError as exc:
         print("peer-set-disclosure: unreadable input: %s" % exc,
               file=sys.stderr)
@@ -279,56 +293,53 @@ def self_test():
 
     # end-to-end over a file: WARN capture rc 1 + --json agreement,
     # clean capture rc 0, unreadable rc 2, --room filter, parse errors
-    with tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                     delete=False) as fh:
-        for e in cap2:
-            row = {"ts": e["ts"].isoformat().replace("+00:00", "Z"),
-                   "kind": e["kind"], "room": e["room"],
-                   "peer": e["peer"]}
-            if e["vote_id"]:
-                row["vote_id"] = e["vote_id"]
-            fh.write(_json.dumps(row) + "\n")
-        fh.write("{oops\n")
-        fh.write('{"ts":"2026-11-16T12:00:00Z","kind":"vote",'
-                 '"room":"x"}\n')
-        warn_path = fh.name
-    opt = build_parser().parse_args([warn_path])
-    import contextlib
-    import io
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rc1 = run(opt)
-    assert rc1 == 1, rc1
-    assert "undisclosed-voter" in buf.getvalue()
-    buf2 = io.StringIO()
-    with contextlib.redirect_stdout(buf2):
-        rcj = run(build_parser().parse_args([warn_path, "--json"]))
-    payload = _json.loads(buf2.getvalue())
-    assert rcj == 1 and len(payload["votes"]) == 3
-    assert len(payload["parse_errors"]) == 2, payload["parse_errors"]
-    clean = tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                        delete=False)
-    clean.write(_json.dumps(
-        {"ts": "2026-11-16T08:00:00Z", "kind": "join",
-         "room": "deal-room", "peer": "p1"}) + "\n")
-    clean.write(_json.dumps(
-        {"ts": "2026-11-16T12:00:00Z", "kind": "vote",
-         "room": "deal-room", "peer": "p1", "vote_id": "v9"}) + "\n")
-    clean.close()
-    buf3 = io.StringIO()
-    with contextlib.redirect_stdout(buf3):
-        rc0 = run(build_parser().parse_args([clean.name]))
-    assert rc0 == 0, rc0
-    assert run(build_parser().parse_args(
-        ["/nonexistent-capture.jsonl"])) == 2
-    buf4 = io.StringIO()
-    with contextlib.redirect_stdout(buf4):
-        rcf = run(build_parser().parse_args(
-            [warn_path, "--room", "ghost"]))
-    assert rcf == 1  # only the parse errors remain WARNs
-    assert "deal-room" not in buf4.getvalue()
-    for p in (warn_path, clean.name):
-        os.unlink(p)
+    with tempfile.TemporaryDirectory(prefix="peer-set-") as td:
+        warn_path = os.path.join(td, "warn.jsonl")
+        with open(warn_path, "w", encoding="utf-8") as fh:
+            for e in cap2:
+                row = {"ts": e["ts"].isoformat().replace("+00:00", "Z"),
+                       "kind": e["kind"], "room": e["room"],
+                       "peer": e["peer"]}
+                if e["vote_id"]:
+                    row["vote_id"] = e["vote_id"]
+                fh.write(_json.dumps(row) + "\n")
+            fh.write("{oops\n")
+            fh.write('{"ts":"2026-11-16T12:00:00Z","kind":"vote",'
+                     '"room":"x"}\n')
+        opt = build_parser().parse_args([warn_path])
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc1 = run(opt)
+        assert rc1 == 1, rc1
+        assert "undisclosed-voter" in buf.getvalue()
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rcj = run(build_parser().parse_args([warn_path, "--json"]))
+        payload = _json.loads(buf2.getvalue())
+        assert rcj == 1 and len(payload["votes"]) == 3
+        assert len(payload["parse_errors"]) == 2, payload["parse_errors"]
+        clean_path = os.path.join(td, "clean.jsonl")
+        with open(clean_path, "w", encoding="utf-8") as clean:
+            clean.write(_json.dumps(
+                {"ts": "2026-11-16T08:00:00Z", "kind": "join",
+                 "room": "deal-room", "peer": "p1"}) + "\n")
+            clean.write(_json.dumps(
+                {"ts": "2026-11-16T12:00:00Z", "kind": "vote",
+                 "room": "deal-room", "peer": "p1", "vote_id": "v9"}) + "\n")
+        buf3 = io.StringIO()
+        with contextlib.redirect_stdout(buf3):
+            rc0 = run(build_parser().parse_args([clean_path]))
+        assert rc0 == 0, rc0
+        assert run(build_parser().parse_args(
+            ["/nonexistent-capture.jsonl"])) == 2
+        buf4 = io.StringIO()
+        with contextlib.redirect_stdout(buf4):
+            rcf = run(build_parser().parse_args(
+                [warn_path, "--room", "ghost"]))
+        assert rcf == 1  # only the parse errors remain WARNs
+        assert "deal-room" not in buf4.getvalue()
     print("peer-set-disclosure self-test OK (deadline-inclusive roster "
           "reconstruction, rejoin, clean vote, late join + undisclosed "
           "voter, early-leaver voter, empty roster, --room/--json, "

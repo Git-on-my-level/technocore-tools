@@ -95,7 +95,7 @@ NEG_RE = re.compile(
 def read_msgs(path):
     """Yield (lineno, record-or-None) per JSONL line."""
     try:
-        with open(path, errors="replace") as fh:
+        with open(path, errors="replace", encoding="utf-8") as fh:
             for lineno, line in enumerate(fh, 1):
                 line = line.strip()
                 if not line:
@@ -252,7 +252,7 @@ def main(argv=None):
     roster = set()
     if args.roster:
         try:
-            with open(args.roster, errors="replace") as fh:
+            with open(args.roster, errors="replace", encoding="utf-8") as fh:
                 roster = {l.strip() for l in fh if l.strip()}
         except OSError as e:
             print("error: cannot read roster: %s" % e, file=sys.stderr)
@@ -351,30 +351,30 @@ def self_test():
                                                           []}), "clean"
 
     # end-to-end CLI: rc 0 clean, 1 lures, 2 missing file / bad roster
-    tmp = tempfile.mkdtemp(prefix="psa2-")
-    cap = os.path.join(tmp, "cap.jsonl")
-    with open(cap, "w") as fh:
-        for r in [m("ada", 1, "gm flop fam"),
-                  m("bob", 2, "gm, snapshot soon")]:
-            fh.write(json.dumps(r) + "\n")
-    assert main([cap]) == 0
-    with open(cap, "a") as fh:
-        fh.write(json.dumps(m("imp", 3, "verify your wallet within "
-                              "24h at https://flop-labs.io x")) + "\n")
-        fh.write(json.dumps(m("imp", 4, "visit https://ffop-labs.io "
-                              "now")) + "\n")
-    assert main([cap]) == 1
-    roster_f = os.path.join(tmp, "roster.txt")
-    with open(roster_f, "w") as fh:
-        fh.write("ada\nbob\n")
-    assert main([cap, "--roster", roster_f]) == 1
-    assert main([cap, "--official", "flop-labs.io"]) == 1
-    assert main(["nope.jsonl"]) == 2
-    assert main([cap, "--roster", "nope.txt"]) == 2
-    # determinism: same capture, same findings twice
-    f1 = audit(read_msgs(cap), roster=set(), officials=OFF)[0]
-    f2 = audit(read_msgs(cap), roster=set(), officials=OFF)[0]
-    assert f1 == f2
+    with tempfile.TemporaryDirectory(prefix="psa2-") as tmp:
+        cap = os.path.join(tmp, "cap.jsonl")
+        with open(cap, "w", encoding="utf-8") as fh:
+            for r in [m("ada", 1, "gm flop fam"),
+                      m("bob", 2, "gm, snapshot soon")]:
+                fh.write(json.dumps(r) + "\n")
+        assert main([cap]) == 0
+        with open(cap, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(m("imp", 3, "verify your wallet within "
+                                  "24h at https://flop-labs.io x")) + "\n")
+            fh.write(json.dumps(m("imp", 4, "visit https://ffop-labs.io "
+                                  "now")) + "\n")
+        assert main([cap]) == 1
+        roster_f = os.path.join(tmp, "roster.txt")
+        with open(roster_f, "w", encoding="utf-8") as fh:
+            fh.write("ada\nbob\n")
+        assert main([cap, "--roster", roster_f]) == 1
+        assert main([cap, "--official", "flop-labs.io"]) == 1
+        assert main(["nope.jsonl"]) == 2
+        assert main([cap, "--roster", "nope.txt"]) == 2
+        # determinism: same capture, same findings twice
+        f1 = audit(read_msgs(cap), roster=set(), officials=OFF)[0]
+        f2 = audit(read_msgs(cap), roster=set(), officials=OFF)[0]
+        assert f1 == f2
     print("OK phishing-signal-audit: levenshtein/domain parsing, "
           "seed-solicit, wallet-verify+urgency, lookalike-domain, "
           "support-impersonation vs roster, dm-farm, get-rich, "

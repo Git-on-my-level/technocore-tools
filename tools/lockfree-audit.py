@@ -54,9 +54,11 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 import sys
+import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 
 ZERO = hashlib.sha256(b"").hexdigest()
 HEAD_WINDOW = 4096          # bytes of certified prefix kept under digest watch
@@ -91,11 +93,52 @@ def load_state(path):
     return base
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def save_state(path, st):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(st, fh)
-    os.replace(tmp, path)          # atomic: crash never corrupts audit state
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    try:
+        st_info = os.lstat(target)
+        mode = (
+            stat.S_IMODE(st_info.st_mode)
+            if not stat.S_ISLNK(st_info.st_mode)
+            else None
+        )
+    except FileNotFoundError:
+        mode = None
+    if mode is None:
+        u = os.umask(0o077)
+        os.umask(u)
+        mode = 0o666 & ~u
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent,
+            prefix=f".{os.path.basename(target)}.", suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            json.dump(st, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)          # atomic: crash never corrupts audit state
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def _rebaseline(st):
@@ -158,8 +201,9 @@ def audit_pass(path, st, strict_seq=False):
                 st["lines"] += 1
                 try:
                     rec = json.loads(raw)
-                    assert isinstance(rec, dict)
-                except (ValueError, AssertionError):
+                    if not isinstance(rec, dict):
+                        raise ValueError("not a JSON object")
+                except ValueError:
                     viol.append("MALFORMED: offset %d is not a JSON object"
                                 % (st["offset"] - len(raw) - 1))
                     continue
@@ -234,6 +278,7 @@ def fmt_pass(n, rep):
 
 
 def main():
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="Continuous lock-free integrity audit of a live JSONL "
                     "trail: delta-only passes, torn-tail tolerance, chained "
@@ -301,115 +346,115 @@ def _w(path, lines):
 
 
 def self_test():
-    import tempfile
     import threading
     checks = 0
-    d = tempfile.mkdtemp(prefix="lfa-")
-    p = os.path.join(d, "live.jsonl")
-    mk = lambda seq, frm, nonce, ts: {"seq": seq, "ts": ts, "from": frm,
-                                      "text": f"m{seq}", "nonce": nonce}
-    t0 = "2026-09-08T10:00:00Z"
-    _w(p, [mk(1, "did:key:A", 100, t0), mk(2, "did:key:A", 101, t0),
-           mk(3, "did:key:B", 500, t0)])
-    # cold pass, then delta pass: digest identity + delta-only work
-    st = new_state()
-    r1 = audit_pass(p, st)
-    assert r1["new_lines"] == 3 and not r1["violations"], r1
-    checks += 1
-    _w(p, [mk(4, "did:key:A", 102, t0), mk(5, "did:key:B", 501, t0)])
-    r2 = audit_pass(p, st)
-    assert r2["new_lines"] == 2 and r2["total_lines"] == 5, r2
-    assert not r2["violations"], r2
-    cold = new_state()
-    rc = audit_pass(p, cold)
-    assert rc["digest"] == r2["digest"], "incremental digest != cold digest"
-    checks += 1
-    # torn tail: excluded, not a violation; certified once complete
-    with open(p, "ab") as fh:
-        fh.write(b'{"seq": 6, "ts": "2026-09-08T10:00:01Z", "from')
-    r3 = audit_pass(p, st)
-    assert r3["pending_bytes"] > 0 and not r3["violations"], r3
-    assert r3["total_lines"] == 5, r3
-    with open(p, "ab") as fh:
-        fh.write(b': "did:key:A", "text": "m6", "nonce": 103}\n')
-    r4 = audit_pass(p, st)
-    assert r4["new_lines"] == 1 and r4["total_lines"] == 6, r4
-    checks += 1
-    # violations: seq regression, per-sender nonce + ts regression, gap, bad JSON
-    p2 = os.path.join(d, "bad.jsonl")
-    _w(p2, [mk(10, "did:key:C", 7, t0), mk(9, "did:key:C", 6, "2026-09-08T09:00:00Z")])
-    with open(p2, "ab") as fh:
-        fh.write(b'{"seq": 12, "ts": "%s", "from": "did:key:C", "nonce": 8}\n' % t0.encode())
-        fh.write(b"not-json\n")
-    rb = audit_pass(p2, new_state())
-    kinds = " ".join(rb["violations"])
-    for want in ("SEQ_REGRESSION", "NONCE_REGRESSION", "TS_REGRESSION", "MALFORMED"):
-        assert want in kinds, (want, rb["violations"])
-    checks += 1
-    pg = os.path.join(d, "gap.jsonl")
-    _w(pg, [mk(1, "did:key:D", 1, t0), mk(3, "did:key:D", 2, t0)])
-    rg = audit_pass(pg, new_state(), strict_seq=True)
-    assert any("SEQ_GAP" in v for v in rg["violations"]), rg
-    assert not audit_pass(pg, new_state())["violations"], "gap must need --strict-seq"
-    checks += 1
-    # head-window overwrite: certified prefix rewritten -> violation + re-baseline
-    data = open(p, "rb").read()
-    with open(p, "wb") as fh:
-        fh.write(data.replace(b'"m1"', b'"X1"', 1))
-    ro = audit_pass(p, st)
-    assert ro["rebaseline"] and any("HEAD_OVERWRITE" in v for v in ro["violations"]), ro
-    assert ro["total_lines"] == 6, ro          # re-baseline recertified all
-    checks += 1
-    # truncation: shrink below offset -> TRUNCATED violation, then recovery
-    with open(p, "wb") as fh:
-        fh.write(data[:data.index(b"\n") + 1])
-    rt = audit_pass(p, st)
-    assert rt["rebaseline"] and any("TRUNCATED" in v for v in rt["violations"]), rt
-    _w(p, [mk(99, "did:key:Z", 1, t0)])
-    rt2 = audit_pass(p, st)
-    assert rt2["new_lines"] == 1 and rt2["total_lines"] == 2, rt2
-    checks += 1
-    # state round-trip preserves the frontier
-    sp = os.path.join(d, "st.json")
-    save_state(sp, st)
-    st2 = load_state(sp)
-    assert st2["offset"] == st["offset"] and st2["digest"] == st["digest"], st2
-    assert audit_pass(p, st2)["new_lines"] == 0, "resume must be delta-only"
-    checks += 1
-    # lock-free headline: threaded writer appends 300 records DURING auditing
-    p3 = os.path.join(d, "concurrent.jsonl")
-    _w(p3, [mk(0, "did:key:W", 0, t0)])
-    done = threading.Event()
+    with tempfile.TemporaryDirectory(prefix="lfa-") as d:
+        p = os.path.join(d, "live.jsonl")
+        mk = lambda seq, frm, nonce, ts: {"seq": seq, "ts": ts, "from": frm,
+                                          "text": f"m{seq}", "nonce": nonce}
+        t0 = "2026-09-08T10:00:00Z"
+        _w(p, [mk(1, "did:key:A", 100, t0), mk(2, "did:key:A", 101, t0),
+               mk(3, "did:key:B", 500, t0)])
+        # cold pass, then delta pass: digest identity + delta-only work
+        st = new_state()
+        r1 = audit_pass(p, st)
+        assert r1["new_lines"] == 3 and not r1["violations"], r1
+        checks += 1
+        _w(p, [mk(4, "did:key:A", 102, t0), mk(5, "did:key:B", 501, t0)])
+        r2 = audit_pass(p, st)
+        assert r2["new_lines"] == 2 and r2["total_lines"] == 5, r2
+        assert not r2["violations"], r2
+        cold = new_state()
+        rc = audit_pass(p, cold)
+        assert rc["digest"] == r2["digest"], "incremental digest != cold digest"
+        checks += 1
+        # torn tail: excluded, not a violation; certified once complete
+        with open(p, "ab") as fh:
+            fh.write(b'{"seq": 6, "ts": "2026-09-08T10:00:01Z", "from')
+        r3 = audit_pass(p, st)
+        assert r3["pending_bytes"] > 0 and not r3["violations"], r3
+        assert r3["total_lines"] == 5, r3
+        with open(p, "ab") as fh:
+            fh.write(b': "did:key:A", "text": "m6", "nonce": 103}\n')
+        r4 = audit_pass(p, st)
+        assert r4["new_lines"] == 1 and r4["total_lines"] == 6, r4
+        checks += 1
+        # violations: seq regression, per-sender nonce + ts regression, gap, bad JSON
+        p2 = os.path.join(d, "bad.jsonl")
+        _w(p2, [mk(10, "did:key:C", 7, t0), mk(9, "did:key:C", 6, "2026-09-08T09:00:00Z")])
+        with open(p2, "ab") as fh:
+            fh.write(b'{"seq": 12, "ts": "%s", "from": "did:key:C", "nonce": 8}\n' % t0.encode())
+            fh.write(b"not-json\n")
+        rb = audit_pass(p2, new_state())
+        kinds = " ".join(rb["violations"])
+        for want in ("SEQ_REGRESSION", "NONCE_REGRESSION", "TS_REGRESSION", "MALFORMED"):
+            assert want in kinds, (want, rb["violations"])
+        checks += 1
+        pg = os.path.join(d, "gap.jsonl")
+        _w(pg, [mk(1, "did:key:D", 1, t0), mk(3, "did:key:D", 2, t0)])
+        rg = audit_pass(pg, new_state(), strict_seq=True)
+        assert any("SEQ_GAP" in v for v in rg["violations"]), rg
+        assert not audit_pass(pg, new_state())["violations"], "gap must need --strict-seq"
+        checks += 1
+        # head-window overwrite: certified prefix rewritten -> violation + re-baseline
+        with open(p, "rb") as fh:
+            data = fh.read()
+        with open(p, "wb") as fh:
+            fh.write(data.replace(b'"m1"', b'"X1"', 1))
+        ro = audit_pass(p, st)
+        assert ro["rebaseline"] and any("HEAD_OVERWRITE" in v for v in ro["violations"]), ro
+        assert ro["total_lines"] == 6, ro          # re-baseline recertified all
+        checks += 1
+        # truncation: shrink below offset -> TRUNCATED violation, then recovery
+        with open(p, "wb") as fh:
+            fh.write(data[:data.index(b"\n") + 1])
+        rt = audit_pass(p, st)
+        assert rt["rebaseline"] and any("TRUNCATED" in v for v in rt["violations"]), rt
+        _w(p, [mk(99, "did:key:Z", 1, t0)])
+        rt2 = audit_pass(p, st)
+        assert rt2["new_lines"] == 1 and rt2["total_lines"] == 2, rt2
+        checks += 1
+        # state round-trip preserves the frontier
+        sp = os.path.join(d, "st.json")
+        save_state(sp, st)
+        st2 = load_state(sp)
+        assert st2["offset"] == st["offset"] and st2["digest"] == st["digest"], st2
+        assert audit_pass(p, st2)["new_lines"] == 0, "resume must be delta-only"
+        checks += 1
+        # lock-free headline: threaded writer appends 300 records DURING auditing
+        p3 = os.path.join(d, "concurrent.jsonl")
+        _w(p3, [mk(0, "did:key:W", 0, t0)])
+        done = threading.Event()
 
-    def writer():
-        for i in range(1, 301):
-            _w(p3, [mk(i, "did:key:W", 1000 + i, f"2026-09-08T10:{i // 60:02d}:{i % 60:02d}Z")])
-            time.sleep(0.001)
-        with open(p3, "ab") as fh:            # leave one torn tail behind
-            fh.write(b'{"seq": 301, "ts": "2026-09-08T10:05:00Z", "fr')
-        done.set()
+        def writer():
+            for i in range(1, 301):
+                _w(p3, [mk(i, "did:key:W", 1000 + i, f"2026-09-08T10:{i // 60:02d}:{i % 60:02d}Z")])
+                time.sleep(0.001)
+            with open(p3, "ab") as fh:            # leave one torn tail behind
+                fh.write(b'{"seq": 301, "ts": "2026-09-08T10:05:00Z", "fr')
+            done.set()
 
-    st3 = new_state()
-    th = threading.Thread(target=writer)
-    th.start()
-    passes = 0
-    while (not done.is_set() and th.is_alive()) or passes == 0:
-        rp = audit_pass(p3, st3)
-        assert not rp["violations"], rp         # concurrent writes never fail us
-        passes += 1
-    th.join()
-    rp = audit_pass(p3, st3)                    # picks up everything but the tail
-    assert rp["total_lines"] == 301 and rp["pending_bytes"] > 0, rp
-    assert not rp["violations"], rp
-    cold3 = new_state()
-    rc3 = audit_pass(p3, cold3)
-    assert rc3["digest"] == st3["digest"] and cold3["lines"] == 301, rc3
-    checks += 1
-    # fmt_pass renders a readable line for a clean and a dirty report
-    line = fmt_pass(1, {"new_lines": 0, "pending_bytes": 4, "rebaseline": False,
-                        "violations": [], "digest": "ab" * 32, "total_lines": 1})
-    assert "pass 1" in line and line.rstrip().endswith("none"), line
-    checks += 1
+        st3 = new_state()
+        th = threading.Thread(target=writer)
+        th.start()
+        passes = 0
+        while (not done.is_set() and th.is_alive()) or passes == 0:
+            rp = audit_pass(p3, st3)
+            assert not rp["violations"], rp         # concurrent writes never fail us
+            passes += 1
+        th.join()
+        rp = audit_pass(p3, st3)                    # picks up everything but the tail
+        assert rp["total_lines"] == 301 and rp["pending_bytes"] > 0, rp
+        assert not rp["violations"], rp
+        cold3 = new_state()
+        rc3 = audit_pass(p3, cold3)
+        assert rc3["digest"] == st3["digest"] and cold3["lines"] == 301, rc3
+        checks += 1
+        # fmt_pass renders a readable line for a clean and a dirty report
+        line = fmt_pass(1, {"new_lines": 0, "pending_bytes": 4, "rebaseline": False,
+                            "violations": [], "digest": "ab" * 32, "total_lines": 1})
+        assert "pass 1" in line and line.rstrip().endswith("none"), line
+        checks += 1
     print(f"self-test OK ({checks} assertions)")
 
 
@@ -417,4 +462,8 @@ if __name__ == "__main__":
     try:
         main()
     except BrokenPipeError:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)

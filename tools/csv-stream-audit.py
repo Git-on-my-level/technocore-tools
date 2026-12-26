@@ -83,7 +83,7 @@ def load_ref_index(path, refcol):
     refcol is a header name, or a 0-based column index when all digits.
     Memory is bounded by the reference table, not the data stream.
     """
-    with open(path, newline="", errors="replace") as fh:
+    with open(path, newline="", encoding="utf-8", errors="replace") as fh:
         rd = csv.reader(fh)
         header = next(rd, None)
         if header is None:
@@ -148,12 +148,25 @@ class LineHasher:
         self._chunk = hashlib.sha256()
         self._rows = 0
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        if not self._fh.closed:
+            self._fh.close()
+
     def __iter__(self):
-        for raw in self._fh:
-            self.total.update(raw)
-            self._chunk.update(raw)
-            yield raw.decode("utf-8", errors="replace")
-        self._fh.close()
+        try:
+            for raw in self._fh:
+                self.total.update(raw)
+                self._chunk.update(raw)
+                yield raw.decode("utf-8", errors="replace")
+        finally:
+            self.close()
 
     def row_done(self):
         self._rows += 1
@@ -219,50 +232,50 @@ def stream_audit(data_path, schema_header=None, fk_specs=(), ref_path=None,
         refs[col] = vals
         ref_stats[spec] = {"ref_rows": rows, "resolved": idx is not None}
 
-    hasher = LineHasher(data_path, chunk_rows)
-    rd = csv.reader(hasher)
     header = None
     rows = repeated_headers = arity_bad = 0
     types = ColumnTypes()
     fk_idx = {}
 
-    for row in rd:
-        rows += 1
-        hasher.row_done()
-        if header is None:
-            header = row
-            if schema_header is not None and row != schema_header:
-                hit({"kind": "header-mismatch",
-                     "detail": "; ".join(compare_headers(schema_header, row))
-                     or "differs from contract"})
-            for col in refs:
-                if col in header:
-                    fk_idx[col] = header.index(col)
-                else:
-                    hit({"kind": "fk-col-missing", "column": col})
-            continue
-        if header_like(row, header):
-            repeated_headers += 1
-            if row != header:
-                hit({"kind": "header-drift",
-                     "detail": "; ".join(compare_headers(header, row))})
-            continue
-        if len(row) != len(header):
-            arity_bad += 1
-            hit({"kind": "arity-drift", "row": rows,
-                 "fields": len(row), "expected": len(header)})
-            continue
-        for i, cell in enumerate(row):
-            f = types.feed(i, cell, rows)
-            if f is not None:
-                if f["column"] < len(header):
-                    f["column"] = header[f["column"]]
-                hit(f)
-        for col, idx in sorted(fk_idx.items()):
-            if row[idx] not in refs[col]:
-                hit({"kind": "fk-violation", "row": rows, "column": col,
-                     "value": row[idx][:40]})
-    digest = hasher.finish()
+    with LineHasher(data_path, chunk_rows) as hasher:
+        rd = csv.reader(hasher)
+        for row in rd:
+            rows += 1
+            hasher.row_done()
+            if header is None:
+                header = row
+                if schema_header is not None and row != schema_header:
+                    hit({"kind": "header-mismatch",
+                         "detail": "; ".join(compare_headers(schema_header, row))
+                         or "differs from contract"})
+                for col in refs:
+                    if col in header:
+                        fk_idx[col] = header.index(col)
+                    else:
+                        hit({"kind": "fk-col-missing", "column": col})
+                continue
+            if header_like(row, header):
+                repeated_headers += 1
+                if row != header:
+                    hit({"kind": "header-drift",
+                         "detail": "; ".join(compare_headers(header, row))})
+                continue
+            if len(row) != len(header):
+                arity_bad += 1
+                hit({"kind": "arity-drift", "row": rows,
+                     "fields": len(row), "expected": len(header)})
+                continue
+            for i, cell in enumerate(row):
+                f = types.feed(i, cell, rows)
+                if f is not None:
+                    if f["column"] < len(header):
+                        f["column"] = header[f["column"]]
+                    hit(f)
+            for col, idx in sorted(fk_idx.items()):
+                if row[idx] not in refs[col]:
+                    hit({"kind": "fk-violation", "row": rows, "column": col,
+                         "value": row[idx][:40]})
+        digest = hasher.finish()
 
     if header is None:
         hit({"kind": "empty-stream", "detail": "no rows parsed"})
@@ -335,7 +348,7 @@ def main(argv=None):
     schema_header = None
     try:
         if opt.schema:
-            with open(opt.schema, newline="", errors="replace") as fh:
+            with open(opt.schema, newline="", encoding="utf-8", errors="replace") as fh:
                 schema_header = next(csv.reader(fh), None)
             if schema_header is None:
                 print("csv-stream-audit: empty schema file",
@@ -343,7 +356,7 @@ def main(argv=None):
                 return 2
         rep = stream_audit(opt.data, schema_header, tuple(opt.fk),
                            opt.ref, opt.chunk_rows, opt.max_findings)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, csv.Error) as exc:
         print("csv-stream-audit: %s" % exc, file=sys.stderr)
         return 2
     if opt.json:
@@ -377,7 +390,7 @@ def self_test():
     root = tempfile.mkdtemp(prefix="csv-stream-")
     try:
         ref = os.path.join(root, "ref.csv")
-        with open(ref, "w", newline="") as fh:
+        with open(ref, "w", newline="", encoding="utf-8") as fh:
             fh.write("customer_id,region\nC1,eu\nC2,us\nC3,eu\n")
         vals, idx, rows = load_ref_index(ref, "customer_id")
         assert load_ref_index(ref, "customer_id") == (vals, idx, rows)
@@ -397,7 +410,7 @@ def self_test():
             "O5,C3,50,tail\n"
             "O6,C2,60\n"                      # arity-drift
         )
-        with open(data, "w", newline="") as fh:
+        with open(data, "w", newline="", encoding="utf-8") as fh:
             fh.write(body)
         rep = stream_audit(data, None, ("customer_id=customer_id",),
                            ref, chunk_rows=2, max_findings=10)
@@ -416,7 +429,7 @@ def self_test():
 
         # any byte change moves every reproducible hash
         data2 = os.path.join(root, "data2.csv")
-        with open(data2, "w", newline="") as fh:
+        with open(data2, "w", newline="", encoding="utf-8") as fh:
             fh.write(body.replace("O5,C3,50", "O5,C3,51"))
         rep2 = stream_audit(data2, None, ("customer_id=customer_id",),
                             ref, chunk_rows=2)
@@ -425,15 +438,15 @@ def self_test():
 
         # schema contract: reordered section header -> header-drift
         schema = os.path.join(root, "schema.csv")
-        with open(schema, "w", newline="") as fh:
+        with open(schema, "w", newline="", encoding="utf-8") as fh:
             fh.write("order_id,customer_id,amount,note\n")
         drift = os.path.join(root, "drift.csv")
-        with open(drift, "w", newline="") as fh:
+        with open(drift, "w", newline="", encoding="utf-8") as fh:
             fh.write("order_id,customer_id,amount,note\n"
                      "O1,C1,10,x\n"
                      "customer_id,order_id,note,amount\n"   # reordered
                      "O2,C2,20,y\n")
-        with open(schema, newline="") as fh:
+        with open(schema, newline="", encoding="utf-8") as fh:
             schema_header = next(csv.reader(fh))
         rep3 = stream_audit(drift, schema_header, chunk_rows=10)
         assert rep3["counts"].get("header-drift") == 1, rep3["counts"]
@@ -441,7 +454,7 @@ def self_test():
 
         # clean stream: rc 0 via main(); findings -> 1; IO -> 2
         clean = os.path.join(root, "clean.csv")
-        with open(clean, "w", newline="") as fh:
+        with open(clean, "w", newline="", encoding="utf-8") as fh:
             fh.write("order_id,customer_id,amount\nO1,C1,10\nO2,C2,20\n")
         rc = main(["--data", clean, "--ref", ref,
                    "--fk", "customer_id=customer_id"])

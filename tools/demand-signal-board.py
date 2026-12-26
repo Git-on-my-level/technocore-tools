@@ -342,7 +342,18 @@ def render(msgs, sigs, clusters, rooms_demand, room_any, end_ts):
     return body + "\n\nself-hash sha256/16: %s\n" % h
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(description="demand-signal board + gaps")
     ap.add_argument("capture", help="message capture (JSONL or plain)")
     ap.add_argument("--year", type=int, default=None,

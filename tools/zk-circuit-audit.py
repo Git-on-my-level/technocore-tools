@@ -95,7 +95,8 @@ def parse_day(text):
 
 
 def parse_ts(text):
-    return dt.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    val = dt.datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    return val if val.tzinfo is not None else val.replace(tzinfo=dt.timezone.utc)
 
 
 def key_of(rec):
@@ -231,6 +232,11 @@ def verdict_of(finding):
 
 def check_manifest(manifest, registry_rows, revoc_rows, opts):
     """Gate a deployment manifest -> summary dict."""
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest must be a JSON object")
+    circuits = manifest.get("circuits", [])
+    if not isinstance(circuits, list):
+        raise ValueError("manifest 'circuits' must be a list")
     now = opts["now"]
     revoked = revocations_of(revoc_rows, now)
     index = {}
@@ -238,7 +244,12 @@ def check_manifest(manifest, registry_rows, revoc_rows, opts):
         if isinstance(rec, dict):
             index[key_of(rec)] = rec
     entries = []
-    for item in manifest.get("circuits", []):
+    for item in circuits:
+        if not isinstance(item, dict):
+            entries.append({"entry": "?@?", "verdict": "REJECTED",
+                            "reasons": ["manifest entry is not an object"],
+                            "score": 0})
+            continue
         want = f"{item.get('circuit')}@{item.get('version')}"
         rec = index.get(want)
         if rec is None:
@@ -299,112 +310,112 @@ def selftest():
         {"subject": f"auditor:{C}", "ts": "2026-12-01T00:00:00Z",
          "reason": "not yet effective"},
     ]
-    td = tempfile.mkdtemp(prefix="zk-circuit-audit-")
+    now_iso = "2026-09-04T00:00:00Z"
+    with tempfile.TemporaryDirectory(prefix="zk-circuit-audit-") as td:
+        def dump(name, rows):
+            path = os.path.join(td, name)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(json.dumps(r) for r in rows) + "\n")
+            return path
 
-    def dump(name, rows):
-        path = os.path.join(td, name)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(json.dumps(r) for r in rows) + "\n")
-        return path
+        reg_path, rev_path = dump("reg.jsonl", reg), dump("rev.jsonl", revocs)
 
-    reg_path, rev_path = dump("reg.jsonl", reg), dump("rev.jsonl", revocs)
+        # lint: clean registry has no findings
+        assert lint_registry(read_jsonl(reg_path)) == []
+        dirty = dump("dirty.jsonl", [
+            {"circuit": "x", "version": 1, "artifact": "nothex",
+             "status": "active", "audits": []},
+            _rec("x", 1, "a", [{"auditor": "not-a-did", "date": "2026-01-01",
+                                "verdict": "pass", "soundness_gap": 0.0}]),
+            {"circuit": "y", "version": 0, "artifact": "b" * 64, "status": "weird",
+             "audits": [_aud(A, "13/13/2026", -1, "ok")]},
+            "not json",
+        ])
+        reasons = " | ".join(why for _, why in lint_registry(read_jsonl(dirty)))
+        for frag in ("artifact digest not 64-hex", "duplicate registration",
+                     "auditor not a did", "version must be a positive int",
+                     "unknown status", "bad audit date", "unknown verdict",
+                     "bad soundness_gap", "active circuit x@1 has no audits",
+                     "not a JSON object"):
+            assert frag in reasons, frag
 
-    # lint: clean registry has no findings
-    assert lint_registry(read_jsonl(reg_path)) == []
-    dirty = dump("dirty.jsonl", [
-        {"circuit": "x", "version": 1, "artifact": "nothex",
-         "status": "active", "audits": []},
-        _rec("x", 1, "a", [{"auditor": "not-a-did", "date": "2026-01-01",
-                            "verdict": "pass", "soundness_gap": 0.0}]),
-        {"circuit": "y", "version": 0, "artifact": "b" * 64, "status": "weird",
-         "audits": [_aud(A, "13/13/2026", -1, "ok")]},
-        "not json",
-    ])
-    reasons = " | ".join(why for _, why in lint_registry(read_jsonl(dirty)))
-    for frag in ("artifact digest not 64-hex", "duplicate registration",
-                 "auditor not a did", "version must be a positive int",
-                 "unknown status", "bad audit date", "unknown verdict",
-                 "bad soundness_gap", "active circuit x@1 has no audits",
-                 "not a JSON object"):
-        assert frag in reasons, frag
+        # evaluate/verdict/score core semantics
+        revoked = revocations_of(read_jsonl(rev_path), now)
+        assert len(revoked) == 2 and f"auditor:{C}" not in revoked
+        ev = {r["circuit"]: evaluate(r, revoked, now, 180, 1e-4, 2) for r in reg}
+        assert verdict_of(ev["semaphore-identity"]) == ("CERTIFIED", [])
+        assert score_of(ev["semaphore-identity"]) == 100
+        assert verdict_of(ev["nullifier"])[0] == "CONDITIONAL"
+        assert score_of(ev["nullifier"]) == 80
+        assert verdict_of(ev["merkle-membership"])[0] == "REJECTED"
+        assert "stale audits" in ev["merkle-membership"]["hard"][0]
+        assert score_of(ev["merkle-membership"]) == 60   # stale + single auditor
+        assert any("soundness gap 3.0e-04" in h for h in ev["range-proof"]["hard"])
+        assert score_of(ev["range-proof"]) == 60         # gap + single auditor
+        assert verdict_of(ev["witness-guard"])[0] == "CONDITIONAL"
+        assert "1 voided" in ev["witness-guard"]["soft"][0]
+        assert score_of(ev["witness-guard"]) == 80
+        assert verdict_of(ev["solo-revoked"])[0] == "REJECTED"
+        assert any("unaudited: all audits voided" in h
+                   for h in ev["solo-revoked"]["hard"])
+        assert score_of(ev["solo-revoked"]) == 20        # pinned artifact only
+        # check: manifest gate, exit codes, --json
+        manifest = {"deployment": "bridge-v4", "circuits": [
+            {"circuit": "semaphore-identity", "version": 3, "artifact": "a" * 64},
+            {"circuit": "range-proof", "version": 1, "artifact": "c" * 64},
+            {"circuit": "semaphore-identity", "version": 9, "artifact": "a" * 64},
+            {"circuit": "nullifier", "version": 5, "artifact": "deadbeef" * 8},
+            {"circuit": "witness-guard", "version": 2, "artifact": "e" * 64},
+            {"circuit": "future", "version": 1, "artifact": "3" * 64},
+        ]}
+        man_path = os.path.join(td, "deploy.json")
+        with open(man_path, "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh)
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = main(["check", man_path, "--registry", reg_path,
+                       "--revocations", rev_path, "--now", now_iso, "--json"])
+        out = json.loads(buf.getvalue())
+        assert rc == 1 and out["checked"] == 6, out
+        assert out["CERTIFIED"] == 2 and out["CONDITIONAL"] == 1, out
+        assert out["REJECTED"] == 3 and out["revoked_subjects"] == 2, out
+        verdicts = {e["entry"]: e["verdict"] for e in out["entries"]}
+        assert verdicts["semaphore-identity@3"] == "CERTIFIED"
+        assert verdicts["future@1"] == "CERTIFIED"
+        assert verdicts["witness-guard@2"] == "CONDITIONAL"
+        assert verdicts["range-proof@1"] == "REJECTED"
+        assert verdicts["semaphore-identity@9"] == "REJECTED"
+        assert verdicts["nullifier@5"] == "REJECTED"
+        why = {e["entry"]: e["reasons"] for e in out["entries"]}
+        assert "circuit version not in registry" in why["semaphore-identity@9"]
+        assert "artifact digest mismatch vs registry" in why["nullifier@5"]
+        clean = {"deployment": "t", "circuits": manifest["circuits"][:1]}
+        clean_path = os.path.join(td, "clean.json")
+        with open(clean_path, "w", encoding="utf-8") as fh:
+            json.dump(clean, fh)
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc = main(["check", clean_path, "--registry", reg_path,
+                       "--revocations", rev_path, "--now", now_iso])
+        assert rc == 0 and "CERTIFIED 1" in buf2.getvalue(), buf2.getvalue()
 
-    # evaluate/verdict/score core semantics
-    opts = {"now": now, "window_days": 180, "max_gap": 1e-4, "min_auditors": 2}
-    revoked = revocations_of(read_jsonl(rev_path), now)
-    assert len(revoked) == 2 and f"auditor:{C}" not in revoked
-    ev = {r["circuit"]: evaluate(r, revoked, now, 180, 1e-4, 2) for r in reg}
-    assert verdict_of(ev["semaphore-identity"]) == ("CERTIFIED", [])
-    assert score_of(ev["semaphore-identity"]) == 100
-    assert verdict_of(ev["nullifier"])[0] == "CONDITIONAL"
-    assert score_of(ev["nullifier"]) == 80
-    assert verdict_of(ev["merkle-membership"])[0] == "REJECTED"
-    assert "stale audits" in ev["merkle-membership"]["hard"][0]
-    assert score_of(ev["merkle-membership"]) == 60   # stale + single auditor
-    assert any("soundness gap 3.0e-04" in h for h in ev["range-proof"]["hard"])
-    assert score_of(ev["range-proof"]) == 60         # gap + single auditor
-    assert verdict_of(ev["witness-guard"])[0] == "CONDITIONAL"
-    assert "1 voided" in ev["witness-guard"]["soft"][0]
-    assert score_of(ev["witness-guard"]) == 80
-    assert verdict_of(ev["solo-revoked"])[0] == "REJECTED"
-    assert any("unaudited: all audits voided" in h
-               for h in ev["solo-revoked"]["hard"])
-    assert score_of(ev["solo-revoked"]) == 20        # pinned artifact only
-    # check: manifest gate, exit codes, --json
-    manifest = {"deployment": "bridge-v4", "circuits": [
-        {"circuit": "semaphore-identity", "version": 3, "artifact": "a" * 64},
-        {"circuit": "range-proof", "version": 1, "artifact": "c" * 64},
-        {"circuit": "semaphore-identity", "version": 9, "artifact": "a" * 64},
-        {"circuit": "nullifier", "version": 5, "artifact": "deadbeef" * 8},
-        {"circuit": "witness-guard", "version": 2, "artifact": "e" * 64},
-        {"circuit": "future", "version": 1, "artifact": "3" * 64},
-    ]}
-    man_path = os.path.join(td, "deploy.json")
-    with open(man_path, "w", encoding="utf-8") as fh:
-        json.dump(manifest, fh)
-    import contextlib
-    import io
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rc = main(["check", man_path, "--registry", reg_path,
-                   "--revocations", rev_path, "--json"])
-    out = json.loads(buf.getvalue())
-    assert rc == 1 and out["checked"] == 6, out
-    assert out["CERTIFIED"] == 2 and out["CONDITIONAL"] == 1, out
-    assert out["REJECTED"] == 3 and out["revoked_subjects"] == 2, out
-    verdicts = {e["entry"]: e["verdict"] for e in out["entries"]}
-    assert verdicts["semaphore-identity@3"] == "CERTIFIED"
-    assert verdicts["future@1"] == "CERTIFIED"
-    assert verdicts["witness-guard@2"] == "CONDITIONAL"
-    assert verdicts["range-proof@1"] == "REJECTED"
-    assert verdicts["semaphore-identity@9"] == "REJECTED"
-    assert verdicts["nullifier@5"] == "REJECTED"
-    why = {e["entry"]: e["reasons"] for e in out["entries"]}
-    assert "circuit version not in registry" in why["semaphore-identity@9"]
-    assert "artifact digest mismatch vs registry" in why["nullifier@5"]
-    clean = {"deployment": "t", "circuits": manifest["circuits"][:1]}
-    clean_path = os.path.join(td, "clean.json")
-    with open(clean_path, "w", encoding="utf-8") as fh:
-        json.dump(clean, fh)
-    buf2 = io.StringIO()
-    with contextlib.redirect_stdout(buf2):
-        rc = main(["check", clean_path, "--registry", reg_path,
-                   "--revocations", rev_path])
-    assert rc == 0 and "CERTIFIED 1" in buf2.getvalue(), buf2.getvalue()
-
-    # score subcommand: exit 1 while active circuits sit below 60
-    buf3 = io.StringIO()
-    with contextlib.redirect_stdout(buf3):
-        rc = main(["score", "--registry", reg_path, "--revocations", rev_path])
-    txt = buf3.getvalue()
-    assert rc == 1, txt
-    assert "rotation@2" in txt and "0" in txt
-    # malformed revocation row -> usage/IO exit 2
-    badrev = dump("badrev.jsonl", [{"subject": "garbage", "ts": "x"}])
-    buf4 = io.StringIO()
-    with contextlib.redirect_stdout(buf4):
-        rc = main(["check", clean_path, "--registry", reg_path,
-                   "--revocations", badrev])
-    assert rc == 2
+        # score subcommand: exit 1 while active circuits sit below 60
+        buf3 = io.StringIO()
+        with contextlib.redirect_stdout(buf3):
+            rc = main(["score", "--registry", reg_path,
+                       "--revocations", rev_path, "--now", now_iso])
+        txt = buf3.getvalue()
+        assert rc == 1, txt
+        assert "rotation@2" in txt and "0" in txt
+        # malformed revocation row -> usage/IO exit 2
+        badrev = dump("badrev.jsonl", [{"subject": "garbage", "ts": "x"}])
+        buf4 = io.StringIO()
+        with contextlib.redirect_stdout(buf4):
+            rc = main(["check", clean_path, "--registry", reg_path,
+                       "--revocations", badrev, "--now", now_iso])
+        assert rc == 2
     print("OK zk-circuit-audit self-test: lint, revocation effectiveness "
           "(voided-auditor collapse, not-yet-effective), verdicts, scores "
           "100/80/60/20/0, manifest gate, exit codes 0/1/2, --json")

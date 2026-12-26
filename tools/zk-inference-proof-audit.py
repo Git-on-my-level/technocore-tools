@@ -252,10 +252,18 @@ def main(argv=None):
 
 def self_test():
     import os
+    import shutil
     import tempfile
     tmp = tempfile.mkdtemp(prefix="zkinf-")
     log = os.path.join(tmp, "log.jsonl")
     claims = os.path.join(tmp, "claims.json")
+    try:
+        _run_self_test(log, claims)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_self_test(log, claims):
     phex = "ab" * 64  # 64 bytes, real minimum size
     ok_text = "The answer is 42."
     pd, od = sha_hex("prompt-1"), sha_hex(ok_text)
@@ -292,7 +300,7 @@ def self_test():
                            "proof_hex": "ff", "public_inputs": []}}))
 
     # clean log: two proven outputs, one open rotation, then new key
-    with open(log, "w") as fh:
+    with open(log, "w", encoding="utf-8") as fh:
         fh.write(inf("2026-11-22T19:42:00Z") + "\n")
         fh.write(inf("2026-11-22T20:00:00Z") + "\n")
         fh.write(json.dumps({"ts": "2026-11-23T09:00:00Z",
@@ -305,12 +313,12 @@ def self_test():
     assert summary["prov-a"]["proven"] == 3, summary
     assert summary["prov-a"]["proven_pct"] == 100.0, summary
     # honest coverage claim passes
-    with open(claims, "w") as fh:
+    with open(claims, "w", encoding="utf-8") as fh:
         json.dump({"prov-a": {"proven_pct": 100.0}}, fh)
     assert main([log, "--claims", claims]) == 0
 
     # proof reuse across different outputs
-    with open(log, "w") as fh:
+    with open(log, "w", encoding="utf-8") as fh:
         fh.write(inf("2026-11-22T19:42:00Z") + "\n")
         fh.write(inf("2026-11-22T20:00:00Z",
                      out="A different answer.") + "\n")
@@ -319,20 +327,20 @@ def self_test():
     assert s["prov-a"]["unproven"] == 0 and s["prov-a"]["outputs"] == 2, s
 
     # silent vk churn: new key with no rotation event
-    with open(log, "w") as fh:
+    with open(log, "w", encoding="utf-8") as fh:
         fh.write(inf("2026-11-22T19:42:00Z") + "\n")
         fh.write(inf("2026-11-22T20:00:00Z", vk="vk-9") + "\n")
     f, _ = audit(log)
     assert any(c == "vk-churn" for _, c, _, _ in f), f
 
     # unproven output inflates nothing: coverage claim must overstate
-    with open(log, "w") as fh:
+    with open(log, "w", encoding="utf-8") as fh:
         fh.write(inf("2026-11-22T19:42:00Z") + "\n")
         fh.write(json.dumps({"ts": "2026-11-22T20:00:00Z",
                              "provider": "prov-a", "model": "glm-4",
                              "prompt_digest": pd, "output_digest": od,
                              "output": ok_text}) + "\n")
-    with open(claims, "w") as fh:
+    with open(claims, "w", encoding="utf-8") as fh:
         json.dump({"prov-a": {"proven_pct": 100.0}}, fh)
     assert main([log, "--claims", claims]) == 1, "must fail: one unproven"
     f, s = audit(log)
@@ -345,25 +353,25 @@ def self_test():
     assert not any(c == "coverage-claim-overstated"
                    for _, c, _, _ in f2), "50%+1 >= 51% within tolerance"
     # claim naming an unseen provider
-    with open(claims, "w") as fh:
+    with open(claims, "w", encoding="utf-8") as fh:
         json.dump({"prov-z": {"proven_pct": 90.0}}, fh)
     f = []
     check_claims(s, {"prov-z": {"proven_pct": 90.0}}, f, 1.0)
     assert any(c == "claim-without-evidence" for _, c, _, _ in f), f
 
     # ts regression, malformed lines, bad usage
-    with open(log, "w") as fh:
+    with open(log, "w", encoding="utf-8") as fh:
         fh.write(inf("2026-11-23T10:00:00Z") + "\n")
         fh.write(inf("2026-11-22T09:00:00Z") + "\n")
     f, _ = audit(log)
     assert any(c == "ts-regression" for _, c, _, _ in f), f
-    with open(log, "w") as fh:
+    with open(log, "w", encoding="utf-8") as fh:
         fh.write("{oops\n")
     f, _ = audit(log)
     assert any(c == "log-malformed" for _, c, _, _ in f), f
     assert main(["nope.jsonl"]) == 2, "missing file is usage/IO"
     assert main([log, "--min-proof-bytes", "-1"]) == 2, "bad threshold"
-    with open(log, "w") as fh:
+    with open(log, "w", encoding="utf-8") as fh:
         fh.write(inf("2026-11-22T19:42:00Z", proof_hex="ff") + "\n")
     f, _ = audit(log)
     assert any(c == "proof-malformed" for _, c, _, _ in f), f

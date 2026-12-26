@@ -62,8 +62,11 @@ contract (0 clean / 1 findings / 2 usage-IO).
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import sys
+import tempfile
 from collections import defaultdict
 from datetime import datetime, timezone
 
@@ -312,12 +315,57 @@ def render_snapshot(stats, findings):
     return body + f"\n\nsnapshot-sha256: {hashlib.sha256(body.encode()).hexdigest()}\n"
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _atomic_write_text(path, content):
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    try:
+        st = os.lstat(target)
+        mode = stat.S_IMODE(st.st_mode) if not stat.S_ISLNK(st.st_mode) else None
+    except FileNotFoundError:
+        mode = None
+    if mode is None:
+        u = os.umask(0o077)
+        os.umask(u)
+        mode = 0o666 & ~u
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent,
+            prefix=f".{os.path.basename(target)}.", suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def run(args):
+    _configure_utf8_stdio()
     try:
         if args.capture == "-":
             lines = sys.stdin.read().splitlines()
         else:
-            with open(args.capture, errors="replace") as fh:
+            with open(args.capture, encoding="utf-8", errors="replace") as fh:
                 lines = fh.read().splitlines()
     except OSError as e:
         print(f"mesh-health-snapshot: cannot read capture: {e}",
@@ -337,8 +385,7 @@ def run(args):
         snap = render_snapshot(stats, findings)
         if args.out:
             try:
-                with open(args.out, "w") as fh:
-                    fh.write(snap)
+                _atomic_write_text(args.out, snap)
                 print(f"snapshot written: {args.out}")
             except OSError as e:
                 print(f"mesh-health-snapshot: cannot write: {e}",
@@ -470,16 +517,15 @@ def self_test():
     assert "parse-error" in ids(analyze([], ["{not json"], _opt())[1])
 
     # rc contract via run() (also proves --json end-to-end)
-    import os
-    path = "/tmp/mesh-health-selftest.jsonl"
-    with open(path, "w") as fh:
-        fh.write("\n".join(json.dumps(r) for r in
-                           fix("k", [f"x{i} ref:{i:08x}"
-                                     for i in range(4)], dt=1.0)) + "\n")
     kw = vars(_opt())
-    rc = run(type("Args", (), dict(capture=path, json=True, out=None,
-                                   **kw))())
-    os.unlink(path)
+    with tempfile.TemporaryDirectory(prefix="mesh-health-") as td:
+        path = os.path.join(td, "selftest.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(json.dumps(r) for r in
+                               fix("k", [f"x{i} ref:{i:08x}"
+                                         for i in range(4)], dt=1.0)) + "\n")
+        rc = run(type("Args", (), dict(capture=path, json=True, out=None,
+                                       **kw))())
     assert rc == 0
     assert run(type("Args", (), dict(capture="/nonexistent/x", json=False,
                                     out=None, **kw))()) == 2

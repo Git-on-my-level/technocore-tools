@@ -188,12 +188,23 @@ def build_parser():
     return ap
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_stdio()
     opt = build_parser().parse_args(argv)
     try:
-        with open(opt.readme, errors="replace") as fh:
+        with open(opt.readme, encoding="utf-8", errors="replace") as fh:
             readme_text = fh.read()
-        with open(opt.tags, errors="replace") as fh:
+        with open(opt.tags, encoding="utf-8", errors="replace") as fh:
             tag_lines = fh.read().splitlines()
     except OSError as exc:
         print("readme-drill-audit: %s" % exc, file=sys.stderr)
@@ -226,7 +237,6 @@ def self_test():
               "later\n- mentions 3.14 in a math note\n"
               "## heading for 0.1.0 drills\n")
     claims = extract_claims(readme)
-    vers = sorted({v for v, _ in claims})
     assert extract_claims(readme) == claims, "claim extraction stable"
     assert any(v == "0.1.0" and "drills" not in s for v, s in claims)
     # decimal prose is not a claim
@@ -264,7 +274,6 @@ def self_test():
 
     rep = audit(readme, tag_log + ["v0.3.0 2026-10-01"],
                 ["when was v0.1.0 tagged?", "any word on 9.9.9?"])
-    kinds = sorted({f["kind"] for f in rep["findings"]})
     assert audit(readme, tag_log + ["v0.3.0 2026-10-01"],
                  ["when was v0.1.0 tagged?", "any word on 9.9.9?"]) == rep
     assert rep["answered"][0]["date"] == "2026-09-01"
@@ -277,22 +286,22 @@ def self_test():
     try:
         rp = os.path.join(root, "README.md")
         tp = os.path.join(root, "tags.log")
-        with open(rp, "w") as fh:
+        with open(rp, "w", encoding="utf-8") as fh:
             fh.write("tool readme\n\nas of v0.1.0 it works\n")
-        with open(tp, "w") as fh:
+        with open(tp, "w", encoding="utf-8") as fh:
             fh.write("v0.1.0 2026-09-01\n")
         rc = main(["--readme", rp, "--tags", tp,
                    "--query", "when was v0.1.0 tagged?"])
         assert rc == 0, rc
-        clean = audit(open(rp).read(), open(tp).readlines(),
-                      ["when was v0.1.0 tagged?"])
+        with open(rp, encoding="utf-8") as rfh, open(tp, encoding="utf-8") as tfh:
+            rtxt, tlines = rfh.read(), tfh.readlines()
+        clean = audit(rtxt, tlines, ["when was v0.1.0 tagged?"])
         assert not clean["findings"], clean
         # determinism
-        again = audit(open(rp).read(), open(tp).readlines(),
-                      ["when was v0.1.0 tagged?"])
+        again = audit(rtxt, tlines, ["when was v0.1.0 tagged?"])
         assert clean == again
         tp2 = os.path.join(root, "tags2.log")
-        with open(tp2, "w") as fh:
+        with open(tp2, "w", encoding="utf-8") as fh:
             fh.write("v0.1.0 2026-09-01\nv0.2.0 2026-09-15\n")
         rc = main(["--readme", rp, "--tags", tp2,
                    "--query", "and 0.2.0?"])

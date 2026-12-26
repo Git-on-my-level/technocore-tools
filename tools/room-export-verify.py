@@ -33,6 +33,7 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 import sys
 import tempfile
 
@@ -251,6 +252,40 @@ def load_receipt(path):
         return json.load(fh)
 
 
+def _atomic_write_text(path, content):
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    try:
+        st = os.lstat(target)
+        mode = stat.S_IMODE(st.st_mode) if not stat.S_ISLNK(st.st_mode) else None
+    except FileNotFoundError:
+        mode = None
+    if mode is None:
+        u = os.umask(0o077)
+        os.umask(u)
+        mode = 0o666 & ~u
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent,
+            prefix=f".{os.path.basename(target)}.", suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Audit a room export for independent verifiability "
@@ -273,6 +308,14 @@ def main(argv=None):
         for f in findings:
             print("error: %s: %s" % (f["code"], f["detail"]), file=sys.stderr)
         return 2
+    if args.out:
+        try:
+            _atomic_write_text(
+                args.out, json.dumps(fresh, indent=1, sort_keys=True) + "\n"
+            )
+        except OSError as exc:
+            print("receipt unwritable: %s" % exc, file=sys.stderr)
+            return 2
     if args.json:
         print(json.dumps({"findings": findings, "receipt": fresh},
                          indent=1, sort_keys=True))
@@ -282,14 +325,11 @@ def main(argv=None):
             print("FINDING %s: %s: %s" % (where, f["code"], f["detail"]))
         print("%d record(s) audited; chain_head=%s...; %d finding(s)"
               % (fresh["count"], fresh["chain_head"][:12], len(findings)))
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            json.dump(fresh, fh, indent=1, sort_keys=True)
-            fh.write("\n")
     if findings:
         return 1
-    print("OK: export independently verifiable (seq order, evictions "
-          "explained, chain intact)" + (", receipt matches" if receipt is not None else ""))
+    if not args.json:
+        print("OK: export independently verifiable (seq order, evictions "
+              "explained, chain intact)" + (", receipt matches" if receipt is not None else ""))
     return 0
 
 
@@ -337,10 +377,12 @@ def self_test():
         assert derive_receipt(exp, parse_jsonl(exp, "e")[0]) == rcpt
 
         # 2. tampered body -> chain flags the exact line; receipt sha diverges
-        lines = open(exp, encoding="utf-8").read().splitlines()
+        with open(exp, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
         lines[6] = lines[6].replace("note-7", "note-7-forged")
         tam = os.path.join(root, "tampered.jsonl")
-        open(tam, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+        with open(tam, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
         f2 = verify_chain(parse_jsonl(tam, "e")[0])
         assert any(x["code"] == "chain-tampered" and x["line"] == 7 for x in f2), f2
         f2 = audit_export(tam, rds)[0]
@@ -355,7 +397,8 @@ def self_test():
 
         # 4. seq regression + duplicate -> ordering findings
         write_room(exp, range(1, 6))
-        good = open(exp, encoding="utf-8").read().splitlines()
+        with open(exp, encoding="utf-8") as fh:
+            good = fh.read().splitlines()
         dup = good[1] + "\n" + good[0] + "\n" + good[0]   # seq 2,1,1
         bad = os.path.join(root, "bad.jsonl")
         with open(bad, "w", encoding="utf-8") as fh:
@@ -397,22 +440,26 @@ def self_test():
         write_reads(rds, [1, 5, 9])
         out = os.path.join(root, "receipt.json")
         assert main(["--export", exp, "--reads", rds, "--out", out]) == 0
-        assert json.load(open(out, encoding="utf-8"))["count"] == 12
+        with open(out, encoding="utf-8") as fh:
+            assert json.load(fh)["count"] == 12
         assert main(["--export", tam, "--reads", rds]) == 1
         assert main(["--export", os.path.join(root, "nope.jsonl"),
                      "--reads", rds]) == 2
         # published receipt that matches -> rc 0; stale one -> rc 1
         assert main(["--export", exp, "--reads", rds, "--receipt", out]) == 0
-        stale = json.load(open(out, encoding="utf-8"))
+        with open(out, encoding="utf-8") as fh:
+            stale = json.load(fh)
         stale["chain_head"] = GENESIS
         stalep = os.path.join(root, "stale.json")
-        json.dump(stale, open(stalep, "w", encoding="utf-8"))
+        with open(stalep, "w", encoding="utf-8") as fh:
+            json.dump(stale, fh)
         assert main(["--export", exp, "--reads", rds, "--receipt", stalep]) == 1
         assert main(["--export", bare, "--reads", rds]) == 1
 
         # parse errors surface as findings, not crashes
         junk = os.path.join(root, "junk.jsonl")
-        open(junk, "w", encoding="utf-8").write('{"seq": 1}\nnot json\n')
+        with open(junk, "w", encoding="utf-8") as fh:
+            fh.write('{"seq": 1}\nnot json\n')
         fj = audit_export(junk, rds)[0]
         assert any(x["code"] == "parse-error" for x in fj), fj
     finally:

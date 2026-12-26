@@ -55,6 +55,7 @@ import base64
 import hashlib
 import json
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -234,12 +235,65 @@ def sha256_file(path):
     return h.hexdigest(), n
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _atomic_write_text(path, content, mode=None):
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    if mode is None:
+        try:
+            st = os.lstat(target)
+            mode = (
+                stat.S_IMODE(st.st_mode)
+                if not stat.S_ISLNK(st.st_mode)
+                else None
+            )
+        except FileNotFoundError:
+            mode = None
+        if mode is None:
+            u = os.umask(0o077)
+            os.umask(u)
+            mode = 0o666 & ~u
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent,
+            prefix=f".{os.path.basename(target)}.", suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            if mode == 0o600:
+                os.chmod(tmp_path, 0o600)
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def read_seed(path):
     try:
-        with open(path) as f:
+        with open(path, "r", encoding="utf-8") as f:
             seed = bytes.fromhex(f.read().strip())
     except OSError as e:
         sys.exit("error: cannot read seed file: %s" % e)
+    except ValueError as e:
+        sys.exit("error: invalid seed hex: %s" % e)
     if len(seed) != 32:
         sys.exit("error: seed file must hold 64 hex chars (32 bytes)")
     return seed
@@ -249,15 +303,20 @@ def cmd_keygen(a):
     seed = os.urandom(32)
     print(did_from_pub(public_key(seed)))
     if a.out and a.out != "-":
-        fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(seed.hex() + "\n")
+        _atomic_write_text(a.out, seed.hex() + "\n", mode=0o600)
         print("seed written to %s (keep secret)" % a.out, file=sys.stderr)
 
 
 def cmd_sign(a):
     seed = read_seed(a.key)
-    msg = open(a.msg, "rb").read() if a.msg != "-" else sys.stdin.buffer.read()
+    if a.msg == "-":
+        msg = sys.stdin.buffer.read()
+    else:
+        try:
+            with open(a.msg, "rb") as f:
+                msg = f.read()
+        except OSError as e:
+            sys.exit("error: cannot read message file: %s" % e)
     print(b64u(sign(seed, msg)))
 
 
@@ -269,16 +328,26 @@ def check_one(pub, msg, sig):
 
 def cmd_verify(a):
     if a.attest:
-        att = json.load(open(a.attest))
+        try:
+            with open(a.attest, "r", encoding="utf-8") as f:
+                att = json.load(f)
+        except (OSError, ValueError) as e:
+            sys.exit("FAIL cannot read attestation: %s" % e)
+        if not isinstance(att, dict) or "signer" not in att or "sig" not in att:
+            sys.exit("FAIL malformed attestation JSON")
         body = {k: v for k, v in att.items() if k != "sig"}
         try:
             pub = pub_from_did(att["signer"])
-        except ValueError as e:
-            sys.exit("FAIL attestation signer: %s" % e)
-        reason = check_one(pub, canonical(body), b64u_decode(att["sig"]))
+            sig = b64u_decode(att["sig"])
+        except (ValueError, TypeError) as e:
+            sys.exit("FAIL attestation signer/sig: %s" % e)
+        reason = check_one(pub, canonical(body), sig)
         if reason:
             sys.exit("FAIL attestation signature: %s" % reason)
-        digest, size = sha256_file(a.msg)
+        try:
+            digest, size = sha256_file(a.msg)
+        except OSError as e:
+            sys.exit("FAIL cannot read artifact: %s" % e)
         if digest != att.get("sha256") or size != att.get("bytes"):
             sys.exit("FAIL artifact digest mismatch: file changed since "
                      "attestation (sha256 %s, %d bytes)" % (digest, size))
@@ -287,10 +356,18 @@ def cmd_verify(a):
         return
     try:
         pub = pub_from_did(a.signer)
-    except ValueError as e:
-        sys.exit("FAIL signer: %s" % e)
-    msg = open(a.msg, "rb").read() if a.msg != "-" else sys.stdin.buffer.read()
-    reason = check_one(pub, msg, b64u_decode(a.sig))
+        sig = b64u_decode(a.sig)
+    except (ValueError, TypeError) as e:
+        sys.exit("FAIL signer/sig: %s" % e)
+    if a.msg == "-":
+        msg = sys.stdin.buffer.read()
+    else:
+        try:
+            with open(a.msg, "rb") as f:
+                msg = f.read()
+        except OSError as e:
+            sys.exit("FAIL cannot read message: %s" % e)
+    reason = check_one(pub, msg, sig)
     if reason:
         sys.exit("FAIL %s" % reason)
     print("OK signature by %s verified offline" % a.signer)
@@ -305,9 +382,7 @@ def cmd_attest(a):
         att["ts"] = a.ts
     att["sig"] = b64u(sign(seed, canonical(att)))
     out = a.out or (a.file + ".attest.json")
-    with open(out, "w") as f:
-        json.dump(att, f, indent=1, sort_keys=True)
-        f.write("\n")
+    _atomic_write_text(out, json.dumps(att, indent=1, sort_keys=True) + "\n")
     print("%s attested by %s (sha256 %s…)" % (att["file"], att["signer"], digest[:16]))
 
 
@@ -324,17 +399,20 @@ def _verify_item(item):
 
 def cmd_batch(a):
     items = []
-    for i, line in enumerate(open(a.bundle), 1):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-            msg = b64u_decode(rec["msg_b64"]) if "msg_b64" in rec else rec["msg"].encode()
-            items.append((str(rec.get("label", "line%d" % i)), msg, rec["sig"], rec["signer"]))
-        except (ValueError, KeyError, TypeError) as e:
-            items.append(("line%d" % i, b"", "", ""))
-            print("line%d: FAIL bad bundle line: %s" % (i, e), file=sys.stderr)
+    with open(a.bundle, "r", encoding="utf-8", errors="replace") as fh:
+        for i, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                if not isinstance(rec, dict):
+                    raise TypeError("record is not a JSON object")
+                msg = b64u_decode(rec["msg_b64"]) if "msg_b64" in rec else rec["msg"].encode()
+                items.append((str(rec.get("label", "line%d" % i)), msg, rec["sig"], rec["signer"]))
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                items.append(("line%d" % i, b"", "", ""))
+                print("line%d: FAIL bad bundle line: %s" % (i, e), file=sys.stderr)
     t0 = time.perf_counter()
     if a.workers > 1:
         from concurrent.futures import ProcessPoolExecutor
@@ -410,7 +488,7 @@ def self_test():
 
     with tempfile.TemporaryDirectory() as d:
         art = os.path.join(d, "lobby.jsonl")
-        with open(art, "w") as f:
+        with open(art, "w", encoding="utf-8") as f:
             f.write('{"seq": 1, "text": "hello"}\n{"seq": 2}\n')
         seed_p = os.path.join(d, "auditor.seed")
         import contextlib
@@ -425,17 +503,19 @@ def self_test():
                       sign(seed2, b"offline sdk")), "keygen sign/verify r/t"
         cmd_attest(argparse.Namespace(key=seed_p, file=art, ts="2026-08-31",
                                       out=None))
-        att = json.load(open(art + ".attest.json"))
+        with open(art + ".attest.json", "r", encoding="utf-8") as f:
+            att = json.load(f)
         assert att["signer"] == did2 and att["bytes"] == 39, "attest fields"
         cmd_verify(argparse.Namespace(msg=art, sig=None, signer=None,
                                       attest=art + ".attest.json"))
-        with open(art, "a") as f:
+        with open(art, "a", encoding="utf-8") as f:
             f.write('{"seq": 3}\n')  # artifact edited after attestation
         rc = _exit_code(lambda: cmd_verify(argparse.Namespace(
             msg=art, sig=None, signer=None, attest=art + ".attest.json")))
         assert rc == 1, "edited artifact not caught"
         att["signer"] = did_from_pub(public_key(os.urandom(32)))
-        json.dump(att, open(art + ".attest.json", "w"))
+        with open(art + ".attest.json", "w", encoding="utf-8") as f:
+            json.dump(att, f)
         rc = _exit_code(lambda: cmd_verify(argparse.Namespace(
             msg=art, sig=None, signer=None, attest=art + ".attest.json")))
         assert rc == 1, "swapped signer not caught"
@@ -448,7 +528,7 @@ def self_test():
             m = ("msg-%d" % i).encode()
             s = sign(seed3 if i != 3 else os.urandom(32), m)
             lines.append(json.dumps({"msg": m.decode(), "sig": b64u(s), "signer": did3}))
-        with open(bundle, "w") as f:
+        with open(bundle, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         for workers in (1, 2):
             buf = io.StringIO()
@@ -472,6 +552,7 @@ def _exit_code(fn):
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("keygen"); p.add_argument("--out", default="-")

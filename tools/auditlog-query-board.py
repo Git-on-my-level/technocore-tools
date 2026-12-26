@@ -54,7 +54,8 @@ def parse_ts(s):
     if not isinstance(s, str):
         return None
     try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+        val = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
     except ValueError:
         return None
 
@@ -267,8 +268,6 @@ def main(argv=None):
 
 
 def self_test():
-    tmp = tempfile.mkdtemp(prefix="alboard-")
-    log = os.path.join(tmp, "audit.jsonl")
     now = parse_ts("2026-10-23T12:00:00Z")
 
     assert parse_ts("2026-10-23T12:00:00Z") == now
@@ -354,23 +353,25 @@ def self_test():
              ev("reward", "prune", 10),
              trun("reward", "indexer", 20),
              trun("events", "reader", 25, dur=7)]
-    with open(log, "w") as fh:
-        for e in clean:
-            fh.write(json.dumps(e) + "\n")
-    rc = main([log, "--now", "2026-10-23T12:00:00Z"])
-    assert rc == 0, "current prune + healthy tools board clean"
-    with open(log, "a") as fh:
-        fh.write('{"ts": "2026-10-21T06:00:00Z", "room": "r", '
-                 '"kind": "append"}\n')
-        fh.write("{oops\n")
-        fh.write('{"ts": "2026-10-21T06:00:00Z", "room": "r", '
-                 '"kind": "snapshot"}\n')
-    rc = main([log, "--now", "2026-10-23T12:00:00Z", "--room", "r"])
-    assert rc == 1, "malformed line + unknown kind are findings"
-    rc = main(["nope.jsonl"])
-    assert rc == 2, "missing log is usage/IO"
-    rc = main([log, "--now", "garbage"])
-    assert rc == 2, "bad --now is usage"
+    with tempfile.TemporaryDirectory(prefix="alboard-") as tmp:
+        log = os.path.join(tmp, "audit.jsonl")
+        with open(log, "w", encoding="utf-8") as fh:
+            for e in clean:
+                fh.write(json.dumps(e) + "\n")
+        rc = main([log, "--now", "2026-10-23T12:00:00Z"])
+        assert rc == 0, "current prune + healthy tools board clean"
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write('{"ts": "2026-10-21T06:00:00Z", "room": "r", '
+                     '"kind": "append"}\n')
+            fh.write("{oops\n")
+            fh.write('{"ts": "2026-10-21T06:00:00Z", "room": "r", '
+                     '"kind": "snapshot"}\n')
+        rc = main([log, "--now", "2026-10-23T12:00:00Z", "--room", "r"])
+        assert rc == 1, "malformed line + unknown kind are findings"
+        rc = main(["nope.jsonl"])
+        assert rc == 2, "missing log is usage/IO"
+        rc = main([log, "--now", "garbage"])
+        assert rc == 2, "bad --now is usage"
     print("OK auditlog-query-board: per-room state, retain-policy "
           "tracking, next-prune due date, overdue/due-soon split, "
           "runtime p50/max + fail-spike, mangled runs, filters, "

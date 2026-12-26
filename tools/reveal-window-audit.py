@@ -243,7 +243,7 @@ def self_test():
     # 5. end-to-end CLI: rc, verdict text, digest determinism, bad file
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "reveal.jsonl")
-        with open(p, "w") as fh:
+        with open(p, "w", encoding="utf-8") as fh:
             fh.write("\n".join(early) + "\n")
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -259,7 +259,7 @@ def self_test():
             rc = main([p])
         assert rc == 1 and "reveal-early" in buf.getvalue()
         bad = os.path.join(d, "bad.jsonl")
-        with open(bad, "w") as fh:
+        with open(bad, "w", encoding="utf-8") as fh:
             fh.write('{"type": "window"}\n')
         buf = io.StringIO()
         with redirect_stdout(buf):

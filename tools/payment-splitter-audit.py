@@ -29,8 +29,6 @@ import inspect
 import json
 import sys
 
-SEVS = ("BLOCK", "WARN", "INFO")
-
 # rule table: (rule_id, severity, why it loses money)
 RULES = (
     ("money-div", "BLOCK",
@@ -71,12 +69,6 @@ def divisions(fn):
             out.append(("//" if isinstance(n.op, ast.FloorDiv) else "/",
                         n))
     return out
-
-
-def divisor_terms(node):
-    """right operand of a division -> the names it is built from."""
-    return {x.id for x in ast.walk(node.right)
-            if isinstance(x, ast.Name)}
 
 
 def guarded(fn):
@@ -242,12 +234,16 @@ def split_minor(total_cents, weights):
     """Hardened payment splitter: integer minor units, guarded
     division, largest-remainder reconciliation. It is runnable (the
     self-test executes it) and prints via --harden as the reference."""
-    if not isinstance(total_cents, int):
+    if isinstance(total_cents, bool) or not isinstance(total_cents, int):
         raise TypeError("total must be integer cents")
     if total_cents < 0:
         raise ValueError("negative total")
+    if (not isinstance(weights, dict) or not weights
+            or any(isinstance(w, bool) or not isinstance(w, int) or w <= 0
+                   for w in weights.values())):
+        raise ValueError("weights must be positive")
     wsum = sum(weights.values())
-    if not weights or wsum <= 0:
+    if wsum <= 0:
         raise ValueError("weights must be positive")
     base = {k: (total_cents * w) // wsum for k, w in weights.items()}
     rem = total_cents - sum(base.values())
@@ -258,7 +254,8 @@ def split_minor(total_cents, weights):
             break
         base[k] += 1
         rem -= 1
-    assert sum(base.values()) == total_cents
+    if sum(base.values()) != total_cents:
+        raise RuntimeError("split reconciliation failed")
     return base
 
 
@@ -272,7 +269,8 @@ def main(argv):
                     help="print hardened reference splitter")
     a = ap.parse_args(argv)
     try:
-        src = open(a.file, errors="replace").read()
+        with open(a.file, encoding="utf-8", errors="replace") as fh:
+            src = fh.read()
         tree = parse_source(src)
     except OSError:
         print(f"usage: cannot read {a.file}", file=sys.stderr)
@@ -301,7 +299,6 @@ def main(argv):
 
 
 def self_test():
-    import inspect
     import io
     import os
     import tempfile
@@ -310,7 +307,7 @@ def self_test():
     def run(src, extra=()):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "split.py")
-            with open(p, "w") as f:
+            with open(p, "w", encoding="utf-8") as f:
                 f.write(src)
             buf = io.StringIO()
             with redirect_stdout(buf):

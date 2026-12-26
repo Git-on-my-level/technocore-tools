@@ -53,7 +53,7 @@ def parse_ts(v):
 
 def load_records(path):
     """Yield (index, record-or-None) per line; None = malformed."""
-    with open(path, "r", errors="replace") as fh:
+    with open(path, "r", errors="replace", encoding="utf-8") as fh:
         for i, line in enumerate(fh):
             line = line.strip()
             if not line:
@@ -384,7 +384,7 @@ def self_test():
 
     def run(recs, extra=()):
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                         delete=False) as tf:
+                                         delete=False, encoding="utf-8") as tf:
             for rec in recs:
                 tf.write((rec if isinstance(rec, str) else json.dumps(rec))
                          + "\n")

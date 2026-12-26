@@ -474,19 +474,32 @@ def main():
     def read_input():
         if not a.paths:
             return sys.stdin.read()
-        return "".join(open(p, errors="replace").read() for p in a.paths)
+        chunks = []
+        for p in a.paths:
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                chunks.append(fh.read())
+        return "".join(chunks)
 
     if a.claim is not None:
         mat = a.material or ""
         if mat.startswith("@"):
-            mat = open(mat[1:], errors="replace").read()
+            try:
+                with open(mat[1:], encoding="utf-8", errors="replace") as fh:
+                    mat = fh.read()
+            except OSError as exc:
+                print(f"keymat-audit: cannot read {mat[1:]}: {exc}", file=sys.stderr)
+                raise SystemExit(2)
         verdict = check_claim(a.claim, classify_material(mat))
         msg = verdict["status"].upper() + (
             ": " + "; ".join(verdict["issues"]) if verdict["issues"] else "")
         print(json.dumps(verdict, ensure_ascii=False) if a.json else msg)
         raise SystemExit(1 if verdict["status"] == "mismatch" else 0)
 
-    text = read_input()
+    try:
+        text = read_input()
+    except OSError as exc:
+        print(f"keymat-audit: {exc}", file=sys.stderr)
+        raise SystemExit(2)
     if a.classify:
         info = classify_material(text)
         keys = ("algorithms", "has_private", "has_public", "kinds")

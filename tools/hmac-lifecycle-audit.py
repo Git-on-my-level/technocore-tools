@@ -245,7 +245,18 @@ def analyze(reg_rows, mac_rows, now, grace=0.0, max_age=90 * DAY):
     return findings, rollup, len(reg_rows), len(mac_rows)
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         prog="hmac-lifecycle-audit",
         description="HMAC secret-epoch rotation / shared-exposure audit")
@@ -408,7 +419,7 @@ def self_test():
             if rows is None:
                 continue
             with tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                             delete=False) as fh:
+                                             delete=False, encoding="utf-8") as fh:
                 fh.write("\n".join(json.dumps(r) for r in rows))
                 paths.append(fh.name)
         try:

@@ -43,9 +43,10 @@ import argparse
 import hashlib
 import hmac
 import json
+import os
+import stat
 import sys
 import tempfile
-import os
 
 FAIL, WARN = "FAIL", "WARN"
 
@@ -65,9 +66,43 @@ def parse_key(hexkey):
         return None
 
 
+def _atomic_write_text(path, content):
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    try:
+        st = os.lstat(target)
+        mode = stat.S_IMODE(st.st_mode) if not stat.S_ISLNK(st.st_mode) else None
+    except FileNotFoundError:
+        mode = None
+    if mode is None:
+        u = os.umask(0o077)
+        os.umask(u)
+        mode = 0o666 & ~u
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent,
+            prefix=f".{os.path.basename(target)}.", suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def read_jsonl(path):
     """Yield (lineno, rec-or-None) for each JSONL line."""
-    with open(path, "r", errors="replace") as fh:
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
         for n, line in enumerate(fh, 1):
             line = line.strip()
             if not line:
@@ -83,10 +118,13 @@ def parse_event(rec, words):
     """Read-event -> (client, height, word, value) or None if invalid."""
     if not isinstance(rec, dict):
         return None
+    raw_h, raw_w = rec.get("height"), rec.get("word")
+    if isinstance(raw_h, bool) or isinstance(raw_w, bool):
+        return None
     try:
-        height = int(rec["height"])
-        word = int(rec["word"])
-    except (KeyError, TypeError, ValueError):
+        height = int(raw_h)
+        word = int(raw_w)
+    except (TypeError, ValueError):
         return None
     client, value, sig = rec.get("client"), rec.get("value"), \
         rec.get("sig")
@@ -217,8 +255,13 @@ def main(argv=None):
         print(f"{sev} {code} {what}", file=sys.stderr)
     lines = [canonical(r) for r in receipts.values()]
     if args.emit:
-        with open(args.emit, "w") as fh:
-            fh.write("\n".join(lines) + ("\n" if lines else ""))
+        try:
+            _atomic_write_text(
+                args.emit, "\n".join(lines) + ("\n" if lines else "")
+            )
+        except OSError as e:
+            print(f"cannot write --emit: {e}", file=sys.stderr)
+            return 2
     for ln in lines:
         print(ln)
     return 1 if findings else 0
@@ -233,141 +276,140 @@ def make_event(client, height, word, value, key):
 
 
 def self_test():
-    tmp = tempfile.mkdtemp(prefix="rwwrd-")
-    events = os.path.join(tmp, "events.jsonl")
-    emitted = os.path.join(tmp, "receipts.jsonl")
-    key = parse_key("cd" * 32)
-    assert key is not None and parse_key("zz") is None
+    with tempfile.TemporaryDirectory(prefix="rwwrd-") as tmp:
+        events = os.path.join(tmp, "events.jsonl")
+        emitted = os.path.join(tmp, "receipts.jsonl")
+        key = parse_key("cd" * 32)
+        assert key is not None and parse_key("zz") is None
 
-    # two's complement: negatives, positives, rejects
-    assert signed_word("0x0000012c") == 300
-    assert signed_word("ffffffff") == -1
-    assert signed_word("0xffffff9c") == -100
-    assert signed_word("80000000") == -(1 << 31)
-    assert signed_word("7fffffff") == (1 << 31) - 1
-    assert signed_word("0x12") is None, "wrong width"
-    assert signed_word("0x0000zz12") is None
-    assert signed_word(7) is None
+        # two's complement: negatives, positives, rejects
+        assert signed_word("0x0000012c") == 300
+        assert signed_word("ffffffff") == -1
+        assert signed_word("0xffffff9c") == -100
+        assert signed_word("80000000") == -(1 << 31)
+        assert signed_word("7fffffff") == (1 << 31) - 1
+        assert signed_word("0x12") is None, "wrong width"
+        assert signed_word("0x0000zz12") is None
+        assert signed_word(7) is None
 
-    ev = make_event("lc-7", 812345, 0, "0x0000012c", key)
-    assert isinstance(ev["sig"], str) and len(ev["sig"]) == 64
-    assert verify_word_sig("lc-7", 812345, 0, "0x0000012c",
-                           ev["sig"], key)
-    # sig covers client, height, word and value
-    assert not verify_word_sig("lc-8", 812345, 0, "0x0000012c",
+        ev = make_event("lc-7", 812345, 0, "0x0000012c", key)
+        assert isinstance(ev["sig"], str) and len(ev["sig"]) == 64
+        assert verify_word_sig("lc-7", 812345, 0, "0x0000012c",
                                ev["sig"], key)
-    assert not verify_word_sig("lc-7", 812346, 0, "0x0000012c",
-                               ev["sig"], key)
-    assert not verify_word_sig("lc-7", 812345, 1, "0x0000012c",
-                               ev["sig"], key)
-    assert not verify_word_sig("lc-7", 812345, 0, "0x0000012d",
-                               ev["sig"], key)
-    assert not verify_word_sig("lc-7", 812345, 0, "0x0000012c",
-                               ev["sig"] + "0", key)
-    assert not verify_word_sig("lc-7", 812345, 0, "0x0000012c",
-                               None, key)
+        # sig covers client, height, word and value
+        assert not verify_word_sig("lc-8", 812345, 0, "0x0000012c",
+                                   ev["sig"], key)
+        assert not verify_word_sig("lc-7", 812346, 0, "0x0000012c",
+                                   ev["sig"], key)
+        assert not verify_word_sig("lc-7", 812345, 1, "0x0000012c",
+                                   ev["sig"], key)
+        assert not verify_word_sig("lc-7", 812345, 0, "0x0000012d",
+                                   ev["sig"], key)
+        assert not verify_word_sig("lc-7", 812345, 0, "0x0000012c",
+                                   ev["sig"] + "0", key)
+        assert not verify_word_sig("lc-7", 812345, 0, "0x0000012c",
+                                   None, key)
 
-    # assembly: 300 + (-100) + 1 = 201; digest is order/churn stable
-    # but content sensitive
-    r1 = block_receipt("lc-7", 812345,
-                       {0: "0x0000012c", 1: "0xffffff9c",
-                        2: "0x00000001"}, key)
-    assert r1["reward"] == 201 and r1["words"] == 3, r1
-    r2 = block_receipt("lc-7", 812345,
-                       {1: "0xffffff9c", 0: "0x0000012c",
-                        2: "0x00000001"}, key)
-    assert r1["digest"] == r2["digest"], "word order must not matter"
-    r3 = block_receipt("lc-7", 812345,
-                       {0: "0x0000012c", 1: "0xffffff9c",
-                        2: "0x00000002"}, key)
-    assert r3["digest"] != r1["digest"], "content must matter"
-    body = {k: v for k, v in r1.items() if k != "sig"}
-    assert hmac.compare_digest(sign(canonical(body), key), r1["sig"])
-    assert r3["reward"] == 202
+        # assembly: 300 + (-100) + 1 = 201; digest is order/churn stable
+        # but content sensitive
+        r1 = block_receipt("lc-7", 812345,
+                           {0: "0x0000012c", 1: "0xffffff9c",
+                            2: "0x00000001"}, key)
+        assert r1["reward"] == 201 and r1["words"] == 3, r1
+        r2 = block_receipt("lc-7", 812345,
+                           {1: "0xffffff9c", 0: "0x0000012c",
+                            2: "0x00000001"}, key)
+        assert r1["digest"] == r2["digest"], "word order must not matter"
+        r3 = block_receipt("lc-7", 812345,
+                           {0: "0x0000012c", 1: "0xffffff9c",
+                            2: "0x00000002"}, key)
+        assert r3["digest"] != r1["digest"], "content must matter"
+        body = {k: v for k, v in r1.items() if k != "sig"}
+        assert hmac.compare_digest(sign(canonical(body), key), r1["sig"])
+        assert r3["reward"] == 202
 
-    # a complete 3-word block for two clients, word-at-a-time
-    words = [("0x0000012c", "0xffffff9c", "0x00000001"),
-             ("0x0000012c", "0xffffff9c", "0x00000001")]
-    with open(events, "w") as fh:
-        for ci, client in enumerate(("lc-7", "lc-9")):
-            for w, v in enumerate(words[ci]):
-                rec = make_event(client, 812345, w, v, key)
-                fh.write(json.dumps(rec) + "\n")
-    rc = main([events, "--key", "cd" * 32, "--words", "3",
-               "--emit", emitted])
-    assert rc == 0, "complete signed word-at-a-time reads are clean"
-    with open(emitted) as fh:
-        rcpts = [json.loads(l) for l in fh if l.strip()]
-    assert len(rcpts) == 2 and all(r["reward"] == 201
-                                   for r in rcpts), rcpts
+        # a complete 3-word block for two clients, word-at-a-time
+        words = [("0x0000012c", "0xffffff9c", "0x00000001"),
+                 ("0x0000012c", "0xffffff9c", "0x00000001")]
+        with open(events, "w", encoding="utf-8") as fh:
+            for ci, client in enumerate(("lc-7", "lc-9")):
+                for w, v in enumerate(words[ci]):
+                    rec = make_event(client, 812345, w, v, key)
+                    fh.write(json.dumps(rec) + "\n")
+        rc = main([events, "--key", "cd" * 32, "--words", "3",
+                   "--emit", emitted])
+        assert rc == 0, "complete signed word-at-a-time reads are clean"
+        with open(emitted, encoding="utf-8") as fh:
+            rcpts = [json.loads(l) for l in fh if l.strip()]
+        assert len(rcpts) == 2 and all(r["reward"] == 201
+                                       for r in rcpts), rcpts
 
-    # drop word 2 for lc-9 -> missing-word FAIL
-    with open(events, "w") as fh:
-        for client in ("lc-7", "lc-9"):
-            for w, v in enumerate(words[0]):
-                if client == "lc-9" and w == 2:
-                    continue
-                fh.write(json.dumps(
-                    make_event(client, 812345, w, v, key)) + "\n")
-    f, r = audit(events, key, 3)
-    assert any(c == "missing-word" and "lc-9/812345/2" in w
-               for _, c, w in f), f
-    rc = main([events, "--key", "cd" * 32, "--words", "3"])
-    assert rc == 1, "incomplete block is a finding"
+        # drop word 2 for lc-9 -> missing-word FAIL
+        with open(events, "w", encoding="utf-8") as fh:
+            for client in ("lc-7", "lc-9"):
+                for w, v in enumerate(words[0]):
+                    if client == "lc-9" and w == 2:
+                        continue
+                    fh.write(json.dumps(
+                        make_event(client, 812345, w, v, key)) + "\n")
+        f, r = audit(events, key, 3)
+        assert any(c == "missing-word" and "lc-9/812345/2" in w
+                   for _, c, w in f), f
+        rc = main([events, "--key", "cd" * 32, "--words", "3"])
+        assert rc == 1, "incomplete block is a finding"
 
+        # reread + out-of-range + bad value + forged sig
+        with open(events, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(make_event("lc-7", 1, 0, "0x00000001",
+                                           key)) + "\n")
+            fh.write(json.dumps(make_event("lc-7", 1, 0, "0x00000001",
+                                           key)) + "\n")
+            fh.write(json.dumps(make_event("lc-7", 1, 5, "0x00000001",
+                                           key)) + "\n")
+            bad = make_event("lc-7", 1, 1, "0x00000002", key)
+            bad["value"] = "0x00000003"  # sig no longer matches
+            fh.write(json.dumps(bad) + "\n")
+            wide = make_event("lc-7", 1, 2, "0x1", key)
+            fh.write(json.dumps(wide) + "\n")
+        f, r = audit(events, key, 4)
+        codes = {c for _, c, _ in f}
+        assert {"reread-word", "word-out-of-range", "unsigned-word",
+                "value-not-word", "missing-word"} <= codes, f
+        # word 5 exceeds --words 4 -> FAIL; forged value breaks its HMAC
+        rc = main([events, "--key", "cd" * 32, "--words", "4"])
+        assert rc == 1, "reread/forged/wide/mixed findings flag"
 
-    # reread + out-of-range + bad value + forged sig
-    with open(events, "w") as fh:
-        fh.write(json.dumps(make_event("lc-7", 1, 0, "0x00000001",
-                                       key)) + "\n")
-        fh.write(json.dumps(make_event("lc-7", 1, 0, "0x00000001",
-                                       key)) + "\n")
-        fh.write(json.dumps(make_event("lc-7", 1, 5, "0x00000001",
-                                       key)) + "\n")
-        bad = make_event("lc-7", 1, 1, "0x00000002", key)
-        bad["value"] = "0x00000003"  # sig no longer matches
-        fh.write(json.dumps(bad) + "\n")
-        wide = make_event("lc-7", 1, 2, "0x1", key)
-        fh.write(json.dumps(wide) + "\n")
-    f, r = audit(events, key, 4)
-    codes = {c for _, c, _ in f}
-    assert {"reread-word", "word-out-of-range", "unsigned-word",
-            "value-not-word", "missing-word"} <= codes, f
-    # word 5 exceeds --words 4 -> FAIL; forged value breaks its HMAC
-    rc = main([events, "--key", "cd" * 32, "--words", "4"])
-    assert rc == 1, "reread/forged/wide/mixed findings flag"
+        # cross-client divergence at the same height
+        with open(events, "w", encoding="utf-8") as fh:
+            for client, vals in (("lc-7", ("0x00000001", "0x00000002")),
+                                 ("lc-9", ("0x00000001", "0x00000005"))):
+                for w, v in enumerate(vals):
+                    fh.write(json.dumps(
+                        make_event(client, 7, w, v, key)) + "\n")
+        f, r = audit(events, key, 2)
+        assert any(c == "cross-client-divergence" for _, c, _ in f), f
+        # agree -> no divergence
+        with open(events, "w", encoding="utf-8") as fh:
+            for client in ("lc-7", "lc-9"):
+                for w, v in enumerate(("0x00000001", "0x00000002")):
+                    fh.write(json.dumps(
+                        make_event(client, 7, w, v, key)) + "\n")
+        f, r = audit(events, key, 2)
+        assert not any(c == "cross-client-divergence" for _, c, _ in f), f
+        rc = main([events, "--key", "cd" * 32, "--words", "2"])
+        assert rc == 0, "agreeing clients are clean"
 
-    # cross-client divergence at the same height
-    with open(events, "w") as fh:
-        for client, vals in (("lc-7", ("0x00000001", "0x00000002")),
-                             ("lc-9", ("0x00000001", "0x00000005"))):
-            for w, v in enumerate(vals):
-                fh.write(json.dumps(
-                    make_event(client, 7, w, v, key)) + "\n")
-    f, r = audit(events, key, 2)
-    assert any(c == "cross-client-divergence" for _, c, _ in f), f
-    # agree -> no divergence
-    with open(events, "w") as fh:
-        for client in ("lc-7", "lc-9"):
-            for w, v in enumerate(("0x00000001", "0x00000002")):
-                fh.write(json.dumps(
-                    make_event(client, 7, w, v, key)) + "\n")
-    f, r = audit(events, key, 2)
-    assert not any(c == "cross-client-divergence" for _, c, _ in f), f
-    rc = main([events, "--key", "cd" * 32, "--words", "2"])
-    assert rc == 0, "agreeing clients are clean"
-
-    # malformed lines and usage paths
-    with open(events, "w") as fh:
-        fh.write("{oops\n")
-    rc = main([events, "--key", "cd" * 32, "--words", "2"])
-    assert rc == 1, "malformed line is a finding"
-    rc = main(["nope.jsonl", "--key", "cd" * 32])
-    assert rc == 2, "missing events file is usage/IO"
-    rc = main([events, "--key", "nothex"])
-    assert rc == 2, "bad key is usage"
-    rc = main([events, "--key", "cd" * 32, "--words", "0"])
-    assert rc == 2, "bad --words is usage"
+        # malformed lines and usage paths
+        with open(events, "w", encoding="utf-8") as fh:
+            fh.write("{oops\n")
+        rc = main([events, "--key", "cd" * 32, "--words", "2"])
+        assert rc == 1, "malformed line is a finding"
+        rc = main(["nope.jsonl", "--key", "cd" * 32])
+        assert rc == 2, "missing events file is usage/IO"
+        rc = main([events, "--key", "nothex"])
+        assert rc == 2, "bad key is usage"
+        rc = main([events, "--key", "cd" * 32, "--words", "0"])
+        assert rc == 2, "bad --words is usage"
     print("OK reward-word-read-audit: two's-complement word parsing "
           "(negatives/width rejects), HMAC per-word sigs cover "
           "client/height/word/value (tamper-rejecting), missing/reread/"

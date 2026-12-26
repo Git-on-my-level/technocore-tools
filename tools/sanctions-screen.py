@@ -186,7 +186,14 @@ def lint_db(rows):
             seen_id[sid] = n
         if not rec.get("entity"):
             bad.append((f"line {n}", "missing entity"))
-        for a in rec.get("addresses", []):
+        addrs = rec.get("addresses", [])
+        if not isinstance(addrs, list):
+            bad.append((f"line {n}", "addresses must be a list"))
+            addrs = []
+        for a in addrs:
+            if not isinstance(a, dict):
+                bad.append((f"line {n}", "address entry is not a JSON object"))
+                continue
             chain, addr = a.get("chain"), str(a.get("addr", ""))
             if chain not in KNOWN_CHAINS:
                 bad.append((f"line {n}",
@@ -211,7 +218,12 @@ def load_index(rows):
     """{(chain, addr): subject} — first wins; lint_db catches conflicts."""
     idx = {}
     for _, rec in rows:
-        for a in (rec.get("addresses", []) if isinstance(rec, dict) else []):
+        addrs = rec.get("addresses", []) if isinstance(rec, dict) else []
+        if not isinstance(addrs, list):
+            continue
+        for a in addrs:
+            if not isinstance(a, dict):
+                continue
             key = (a.get("chain"),
                    normalize(a.get("chain"), a.get("addr", "")))
             if key[1] and key not in idx:
@@ -354,114 +366,124 @@ def record_alerts(path, findings, now):
 
 
 def selftest():
-    tmp = tempfile.mkdtemp(prefix="sanctions-selftest-")
+    with tempfile.TemporaryDirectory(prefix="sanctions-selftest-") as tmp:
+        def dump(name, rows):
+            path = os.path.join(tmp, name)
+            with open(path, "w", encoding="utf-8") as fh:
+                for r in rows:
+                    fh.write(json.dumps(r) + "\n")
+            return path
 
-    def dump(name, rows):
-        path = os.path.join(tmp, name)
-        with open(path, "w", encoding="utf-8") as fh:
-            for r in rows:
-                fh.write(json.dumps(r) + "\n")
-        return path
+        def run(argv):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = main(argv)
+            return rc, buf.getvalue()
 
-    def run(argv):
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = main(argv)
-        return rc, buf.getvalue()
+        def eth(b):
+            return "0x" + b * 20
 
-    def eth(b):
-        return "0x" + b * 20
+        def tx(h, m, f, t, amt, **kw):
+            r = {"ts": f"2026-09-05T{h:02d}:{m:02d}:00Z", "chain": "eth",
+                 "from": f, "to": t, "amount": amt}
+            r.update(kw)
+            return r
 
-    def tx(h, m, f, t, amt, **kw):
-        r = {"ts": f"2026-09-05T{h:02d}:{m:02d}:00Z", "chain": "eth",
-             "from": f, "to": t, "amount": amt}
-        r.update(kw)
-        return r
+        # address validation on real vectors, incl. corruption rejection
+        btc1 = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+        assert check_btc(btc1) == "p2pkh"
+        assert check_btc("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb") is None
+        assert check_btc("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4") \
+            == "segwit-v0"
+        assert check_btc("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5") is None
+        assert normalize("eth", "0x" + "Ab" * 20) == eth("ab")
+        assert normalize("eth", "0x123") is None
 
-    # address validation on real vectors, incl. corruption rejection
-    btc1 = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
-    assert check_btc(btc1) == "p2pkh"
-    assert check_btc("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNb") is None
-    assert check_btc("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4") \
-        == "segwit-v0"
-    assert check_btc("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5") is None
-    assert normalize("eth", "0x" + "Ab" * 20) == eth("ab")
-    assert normalize("eth", "0x123") is None
+        db = [{"id": "OFAC-1", "entity": "Lazarus Group", "aliases": ["Hermit"],
+               "program": "DPRK3", "listed": "2022-06-01",
+               "addresses": [{"chain": "eth", "addr": eth("D1")},
+                             {"chain": "btc", "addr": btc1}]},
+              {"id": "OFAC-2", "entity": "Ryuk Operator", "program": "CYBER2",
+               "listed": "2023-02-15",
+               "addresses": [{"chain": "eth", "addr": eth("aa")}]}]
+        dbp = dump("db.jsonl", db)
+        assert lint_db(read_jsonl(dbp)) == []
+        idx = load_index(read_jsonl(dbp))
+        assert len(idx) == 3
+        hit = screen_addr(idx, "eth", eth("d1"))
+        assert hit["verdict"] == "MATCH" and hit["entity"] == "Lazarus Group"
+        assert hit["reroute_chains"] == ["btc"] and hit["cross_chain"]
+        assert screen_addr(idx, "eth", eth("77"))["verdict"] == "CLEAR"
+        assert screen_addr(idx, "eth", "nothex")["verdict"] == "INVALID"
 
-    db = [{"id": "OFAC-1", "entity": "Lazarus Group", "aliases": ["Hermit"],
-           "program": "DPRK3", "listed": "2022-06-01",
-           "addresses": [{"chain": "eth", "addr": eth("D1")},
-                         {"chain": "btc", "addr": btc1}]},
-          {"id": "OFAC-2", "entity": "Ryuk Operator", "program": "CYBER2",
-           "listed": "2023-02-15",
-           "addresses": [{"chain": "eth", "addr": eth("aa")}]}]
-    dbp = dump("db.jsonl", db)
-    assert lint_db(read_jsonl(dbp)) == []
-    idx = load_index(read_jsonl(dbp))
-    assert len(idx) == 3
-    hit = screen_addr(idx, "eth", eth("d1"))
-    assert hit["verdict"] == "MATCH" and hit["entity"] == "Lazarus Group"
-    assert hit["reroute_chains"] == ["btc"] and hit["cross_chain"]
-    assert screen_addr(idx, "eth", eth("77"))["verdict"] == "CLEAR"
-    assert screen_addr(idx, "eth", "nothex")["verdict"] == "INVALID"
+        dirty = dump("dirty.jsonl", [
+            {"id": "X", "entity": "E", "listed": "2024-01-01",
+             "addresses": [{"chain": "eth", "addr": "0xzz"}]},
+            {"id": "X", "entity": "E2", "listed": "nope",
+             "addresses": [{"chain": "eth", "addr": eth("aa")}]}])
+        assert len(lint_db(read_jsonl(dirty))) == 3
 
-    dirty = dump("dirty.jsonl", [
-        {"id": "X", "entity": "E", "listed": "2024-01-01",
-         "addresses": [{"chain": "eth", "addr": "0xzz"}]},
-        {"id": "X", "entity": "E2", "listed": "nope",
-         "addresses": [{"chain": "eth", "addr": eth("aa")}]}])
-    assert len(lint_db(read_jsonl(dirty))) == 3
+        peeled, sink = eth("ee"), eth("99")
+        txs = [tx(10, 0, eth("bb"), eth("D1"), 12.5, txid="t1"),
+               tx(10, 5, eth("cc"), eth("77"), 1.0, txid="t2"),
+               tx(10, 6, "0xzz", eth("88"), 2.0, txid="t3"),
+               tx(11, 0, peeled, sink, 100.0), tx(12, 0, peeled, sink, 40.0),
+               tx(13, 0, peeled, sink, 16.0), tx(14, 0, peeled, sink, 5.0)]
+        txp = dump("txs.jsonl", txs)
+        trows = read_jsonl(txp)
+        finds = screen_batch(trows, idx)
+        blocks = [f for f in finds if f["severity"] == "block"]
+        assert len(blocks) == 1 and blocks[0]["entity"] == "Lazarus Group"
+        assert blocks[0]["reroute_chains"] == ["btc"]
+        assert "reroute vector" in blocks[0]["detail"]
+        assert len([f for f in finds if f["kind"] == "invalid-address"]) == 1
+        peels = peel_chains(trows)
+        assert len(peels) == 1 and peels[0]["hops"] == 4
+        assert peels[0]["amounts"] == [100.0, 40.0, 16.0, 5.0]
+        flat = [tx(10 + k, 0, peeled, sink, 10.0) for k in range(5)]
+        assert peel_chains(read_jsonl(dump("flat.jsonl", flat))) == []
 
-    peeled, sink = eth("ee"), eth("99")
-    txs = [tx(10, 0, eth("bb"), eth("D1"), 12.5, txid="t1"),
-           tx(10, 5, eth("cc"), eth("77"), 1.0, txid="t2"),
-           tx(10, 6, "0xzz", eth("88"), 2.0, txid="t3"),
-           tx(11, 0, peeled, sink, 100.0), tx(12, 0, peeled, sink, 40.0),
-           tx(13, 0, peeled, sink, 16.0), tx(14, 0, peeled, sink, 5.0)]
-    txp = dump("txs.jsonl", txs)
-    trows = read_jsonl(txp)
-    finds = screen_batch(trows, idx)
-    blocks = [f for f in finds if f["severity"] == "block"]
-    assert len(blocks) == 1 and blocks[0]["entity"] == "Lazarus Group"
-    assert blocks[0]["reroute_chains"] == ["btc"]
-    assert "reroute vector" in blocks[0]["detail"]
-    assert len([f for f in finds if f["kind"] == "invalid-address"]) == 1
-    peels = peel_chains(trows)
-    assert len(peels) == 1 and peels[0]["hops"] == 4
-    assert peels[0]["amounts"] == [100.0, 40.0, 16.0, 5.0]
-    flat = [tx(10 + k, 0, peeled, sink, 10.0) for k in range(5)]
-    assert peel_chains(read_jsonl(dump("flat.jsonl", flat))) == []
+        apath = os.path.join(tmp, "alerts.jsonl")
+        allf = finds + peels
+        t0 = _parse_ts("2026-09-05T15:00:00Z")
+        assert record_alerts(apath, allf, t0) == (len(allf), 0)
+        assert record_alerts(apath, allf, t0) == (0, len(allf))
+        logged = [r for _, r in read_jsonl(apath)]
+        assert len(logged) == len(allf) and all(r.get("key") for r in logged)
 
-    apath = os.path.join(tmp, "alerts.jsonl")
-    allf = finds + peels
-    t0 = _parse_ts("2026-09-05T15:00:00Z")
-    assert record_alerts(apath, allf, t0) == (len(allf), 0)
-    assert record_alerts(apath, allf, t0) == (0, len(allf))
-    logged = [r for _, r in read_jsonl(apath)]
-    assert len(logged) == len(allf) and all(r.get("key") for r in logged)
-
-    rc, txt = run(["screen", eth("d1"), "--chain", "eth", "--db", dbp])
-    assert rc == 1 and "MATCH" in txt and "reroute" in txt
-    rc, txt = run(["screen", eth("77"), "--chain", "eth", "--db", dbp])
-    assert rc == 0 and "CLEAR" in txt
-    rc, txt = run(["batch", txp, "--db", dbp, "--json"])
-    assert rc == 1 and json.loads(txt)["blocks"] == 1
-    rc, txt = run(["watch", txp, "--db", dbp, "--alerts",
-                   os.path.join(tmp, "w.jsonl"), "--now",
-                   "2026-09-05T15:00:00Z"])
-    assert rc == 1 and "alerts: 3 new" in txt
-    rc, txt = run(["lint", dbp])
-    assert rc == 0 and "LINT OK" in txt
-    assert run(["lint", dirty])[0] == 1
-    assert run(["screen", eth("77"), "--chain", "eth", "--db",
-                os.path.join(tmp, "missing.jsonl")])[0] == 2
+        rc, txt = run(["screen", eth("d1"), "--chain", "eth", "--db", dbp])
+        assert rc == 1 and "MATCH" in txt and "reroute" in txt
+        rc, txt = run(["screen", eth("77"), "--chain", "eth", "--db", dbp])
+        assert rc == 0 and "CLEAR" in txt
+        rc, txt = run(["batch", txp, "--db", dbp, "--json"])
+        assert rc == 1 and json.loads(txt)["blocks"] == 1
+        rc, txt = run(["watch", txp, "--db", dbp, "--alerts",
+                       os.path.join(tmp, "w.jsonl"), "--now",
+                       "2026-09-05T15:00:00Z"])
+        assert rc == 1 and "alerts: 3 new" in txt
+        rc, txt = run(["lint", dbp])
+        assert rc == 0 and "LINT OK" in txt
+        assert run(["lint", dirty])[0] == 1
+        assert run(["screen", eth("77"), "--chain", "eth", "--db",
+                    os.path.join(tmp, "missing.jsonl")])[0] == 2
     print("OK sanctions-screen self-test: base58check/bech32 validation "
           "(incl. checksum corruption), screen match/clear/invalid, "
           "cross-chain reroute vector, batch + peel findings, alert "
           "dedupe, lint, exit codes 0/1/2, --json")
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         prog="sanctions-screen",
         description="Cross-chain sanctions screening and compliance alerts")
@@ -519,6 +541,8 @@ def main(argv=None):
         if args.cmd == "watch":
             now = (_parse_ts(args.now) if args.now
                    else dt.datetime.now(dt.timezone.utc))
+            if now is None:
+                raise ValueError(f"invalid --now timestamp: {args.now!r}")
             added, dup = record_alerts(args.alerts, findings, now)
         blocks = sum(1 for f in findings if f["severity"] == "block")
         if args.json:

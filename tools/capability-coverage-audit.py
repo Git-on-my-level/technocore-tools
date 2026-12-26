@@ -267,7 +267,7 @@ def self_test():
         try:
             for cap in caps:
                 with tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                                 delete=False) as tf:
+                                                 delete=False, encoding="utf-8") as tf:
                     tf.write("\n".join(r if isinstance(r, str)
                                        else json.dumps(r)
                                        for r in cap) + "\n")

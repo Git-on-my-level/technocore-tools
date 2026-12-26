@@ -397,7 +397,7 @@ def main(argv=None):
 
     if args.file:
         try:
-            with open(args.file, "r", errors="replace") as fh:
+            with open(args.file, "r", errors="replace", encoding="utf-8") as fh:
                 lines = fh.readlines()
         except OSError as exc:
             print("cannot read %s: %s" % (args.file, exc), file=sys.stderr)

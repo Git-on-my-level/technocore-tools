@@ -50,9 +50,15 @@ MIRROR_TOL = 0.10       # cross-node mirrored-value tolerance
 TIERS = [("idle", 0.0, IDLE_TOK_S), ("low", IDLE_TOK_S, 25.0),
          ("high", 25.0, LOAD_TOK_S), ("loaded", LOAD_TOK_S, float("inf"))]
 
-CODES = ("power-load-inversion", "labels-swapped", "non-monotonic-power",
-         "meter-changed", "sample-interval-changed", "cluster-nodes-changed",
-         "sample-interval-drift")
+
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
 
 
 def parse_ts(v):
@@ -124,9 +130,9 @@ def parse_stream(fh):
 
 def load_records(path):
     """Read JSONL capture (path or '-' for stdin) -> (records, skipped)."""
-    fh = sys.stdin if path == "-" else open(
-        path, "r", encoding="utf-8", errors="replace")
-    with fh:
+    if path == "-":
+        return parse_stream(sys.stdin)
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
         return parse_stream(fh)
 
 
@@ -278,6 +284,7 @@ def render(findings, stats, skipped):
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("capture", nargs="?", default="-",
                     help="JSONL telemetry capture ('-' = stdin)")
@@ -382,16 +389,17 @@ def self_test():
     assert any(f["code"] == "non-monotonic-power" for f in findings)
 
     # 7. end-to-end CLI: dirty capture -> rc 1, clean capture -> rc 0
-    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", encoding="utf-8", delete=False) as fh:
         fh.write(jsonl(seq303175))
         dirty = fh.name
-    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", encoding="utf-8", delete=False) as fh:
         fh.write(jsonl(clean))
         tidy = fh.name
     try:
         for path, expect in ((dirty, 1), (tidy, 0)):
             r = subprocess.run([sys.executable, os.path.abspath(__file__), path],
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True,
+                               encoding="utf-8", timeout=60)
             assert r.returncode == expect, (path, r.returncode, r.stdout)
     finally:
         os.unlink(dirty)
