@@ -56,10 +56,47 @@ What it does:
 import argparse
 import hashlib
 import json
+import os
+import stat
 import sys
+import tempfile
 from datetime import datetime
 
 FAIL, WARN = "FAIL", "WARN"
+
+
+def _atomic_write_text(path, content):
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    try:
+        st = os.lstat(target)
+        mode = stat.S_IMODE(st.st_mode) if not stat.S_ISLNK(st.st_mode) else None
+    except FileNotFoundError:
+        mode = None
+    if mode is None:
+        u = os.umask(0o077)
+        os.umask(u)
+        mode = 0o666 & ~u
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent,
+            prefix=f".{os.path.basename(target)}.", suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def canonical(rec):
@@ -166,15 +203,22 @@ def audit(events, findings, interval_s, max_gap_s, max_latency_ms):
                                  "different prompt"))
         slot["events"].append((ts, rec))
         lat = rec.get("latency_ms")
-        if isinstance(lat, (int, float)) and max_latency_ms and \
-                lat > max_latency_ms:
+        if (isinstance(lat, (int, float)) and not isinstance(lat, bool)
+                and max_latency_ms and lat > max_latency_ms):
             findings.append((WARN, "latency-outlier",
                              f"line {n}: latency {lat}ms"))
 
+    def _response_sort_key(rec):
+        resp = rec.get("response", "")
+        if isinstance(resp, str):
+            return (0, resp)
+        return (1, canonical(resp))
+
     summary = {}
     for (prov, run), slot in sorted(per_key.items()):
-        evs = sorted(slot["events"], key=lambda t: (t[0], t[1].get(
-            "response", "")))
+        evs = sorted(slot["events"], key=lambda t: (
+            t[0], _response_sort_key(t[1])
+        ))
         head = slot["chain"]
         for ts, rec in evs:
             head = chain_hash(head, rec.get("response"))
@@ -268,9 +312,10 @@ def main(argv=None):
                              "recomputed head != --verify"))
     if args.emit:
         try:
-            with open(args.emit, "w", encoding="utf-8") as fh:
-                for stats in summary.values():
-                    fh.write(canonical(stats) + "\n")
+            _atomic_write_text(
+                args.emit,
+                "".join(canonical(stats) + "\n" for stats in summary.values()),
+            )
         except OSError as e:
             print(f"cannot write --emit: {e}", file=sys.stderr)
             return 2
@@ -283,147 +328,146 @@ def main(argv=None):
 
 
 def self_test():
-    import os
-    import tempfile
-    tmp = tempfile.mkdtemp(prefix="parity-")
-    log = os.path.join(tmp, "parity.jsonl")
-    claims = os.path.join(tmp, "claims.json")
+    with tempfile.TemporaryDirectory(prefix="parity-") as tmp:
+        log = os.path.join(tmp, "parity.jsonl")
+        claims = os.path.join(tmp, "claims.json")
 
-    def ev(run, ts, prompt, seed, response, provider="prov-a",
-           latency_ms=100):
-        return json.dumps({"run": run, "provider": provider, "ts": ts,
-                           "prompt": prompt, "seed": seed,
-                           "response": response,
-                           "latency_ms": latency_ms})
+        def ev(run, ts, prompt, seed, response, provider="prov-a",
+               latency_ms=100):
+            return json.dumps({"run": run, "provider": provider, "ts": ts,
+                               "prompt": prompt, "seed": seed,
+                               "response": response,
+                               "latency_ms": latency_ms})
 
-    assert frozen_digest("p", 41) == frozen_digest("p", 41)
-    assert frozen_digest("p", 41) != frozen_digest("p", 42)
-    assert frozen_digest("p", 41) != frozen_digest("q", 41)
-    h = hashlib.sha256(b"parity").hexdigest()
-    assert chain_hash(h, "a") != chain_hash(h, "b")
-    assert chain_hash(chain_hash(h, "a"), "b") != chain_hash(
-        chain_hash(h, "b"), "a"), "order must matter"
-    assert parse_ts("2026-11-23T10:00:00Z") == parse_ts(
-        "2026-11-23T10:00:00+00:00")
-    assert parse_ts(None) is None and parse_ts("junk") is None
+        assert frozen_digest("p", 41) == frozen_digest("p", 41)
+        assert frozen_digest("p", 41) != frozen_digest("p", 42)
+        assert frozen_digest("p", 41) != frozen_digest("q", 41)
+        h = hashlib.sha256(b"parity").hexdigest()
+        assert chain_hash(h, "a") != chain_hash(h, "b")
+        assert chain_hash(chain_hash(h, "a"), "b") != chain_hash(
+            chain_hash(h, "b"), "a"), "order must matter"
+        assert parse_ts("2026-11-23T10:00:00Z") == parse_ts(
+            "2026-11-23T10:00:00+00:00")
+        assert parse_ts(None) is None and parse_ts("junk") is None
 
-    # five responses inside three hour-buckets -> uptime 3/3, clean
-    with open(log, "w") as fh:
-        fh.write(ev("r1", "2026-11-23T10:00:00Z", "P", 1, "a1") + "\n")
-        fh.write(ev("r1", "2026-11-23T10:30:00Z", "P", 1, "a2") + "\n")
-        fh.write(ev("r1", "2026-11-23T11:45:00Z", "P", 1, "a3") + "\n")
-        fh.write(ev("r1", "2026-11-23T12:20:00Z", "P", 1, "a4") + "\n")
-        fh.write(ev("r1", "2026-11-23T12:50:00Z", "P", 1, "a5") + "\n")
-    rc = main([log])
-    assert rc == 0, "clean parity log passes"
-    out = audit(read_events(log, []), [], 3600, 0, 0)
-    s = out["prov-a/r1"]
-    assert s["events"] == 5 and abs(s["uptime_pct"] - 100.0) < 1e-9, s
-    head = s["chain_head"]
-    assert main([log, "--verify", head]) == 0, "head recomputes"
-    # editing one response must break the chain head
-    with open(log, "w") as fh:
-        fh.write(ev("r1", "2026-11-23T10:00:00Z", "P", 1, "a1") + "\n")
-        fh.write(ev("r1", "2026-11-23T10:30:00Z", "P", 1, "TAMPERED")
-                 + "\n")
-        fh.write(ev("r1", "2026-11-23T11:45:00Z", "P", 1, "a3") + "\n")
-        fh.write(ev("r1", "2026-11-23T12:20:00Z", "P", 1, "a4") + "\n")
-        fh.write(ev("r1", "2026-11-23T12:50:00Z", "P", 1, "a5") + "\n")
-    assert main([log, "--verify", head]) == 1, "edited response breaks head"
+        # five responses inside three hour-buckets -> uptime 3/3, clean
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write(ev("r1", "2026-11-23T10:00:00Z", "P", 1, "a1") + "\n")
+            fh.write(ev("r1", "2026-11-23T10:30:00Z", "P", 1, "a2") + "\n")
+            fh.write(ev("r1", "2026-11-23T11:45:00Z", "P", 1, "a3") + "\n")
+            fh.write(ev("r1", "2026-11-23T12:20:00Z", "P", 1, "a4") + "\n")
+            fh.write(ev("r1", "2026-11-23T12:50:00Z", "P", 1, "a5") + "\n")
+        rc = main([log])
+        assert rc == 0, "clean parity log passes"
+        out = audit(read_events(log, []), [], 3600, 0, 0)
+        s = out["prov-a/r1"]
+        assert s["events"] == 5 and abs(s["uptime_pct"] - 100.0) < 1e-9, s
+        head = s["chain_head"]
+        assert main([log, "--verify", head]) == 0, "head recomputes"
+        # editing one response must break the chain head
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write(ev("r1", "2026-11-23T10:00:00Z", "P", 1, "a1") + "\n")
+            fh.write(ev("r1", "2026-11-23T10:30:00Z", "P", 1, "TAMPERED")
+                     + "\n")
+            fh.write(ev("r1", "2026-11-23T11:45:00Z", "P", 1, "a3") + "\n")
+            fh.write(ev("r1", "2026-11-23T12:20:00Z", "P", 1, "a4") + "\n")
+            fh.write(ev("r1", "2026-11-23T12:50:00Z", "P", 1, "a5") + "\n")
+        assert main([log, "--verify", head]) == 1, "edited response breaks head"
 
-    # frozen-config drift: same run, changed prompt mid-run
-    with open(log, "w") as fh:
-        fh.write(ev("r1", "2026-11-23T10:00:00Z", "P", 1, "a1") + "\n")
-        fh.write(ev("r1", "2026-11-23T11:00:00Z", "P2", 1, "a2") + "\n")
-    f = []
-    audit(read_events(log, f), f, 3600, 0, 0)
-    assert any(c == "frozen-config-drift" for _, c, _ in f), f
+        # frozen-config drift: same run, changed prompt mid-run
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write(ev("r1", "2026-11-23T10:00:00Z", "P", 1, "a1") + "\n")
+            fh.write(ev("r1", "2026-11-23T11:00:00Z", "P2", 1, "a2") + "\n")
+        f = []
+        audit(read_events(log, f), f, 3600, 0, 0)
+        assert any(c == "frozen-config-drift" for _, c, _ in f), f
 
-    # missing frozen fields
-    with open(log, "w") as fh:
-        fh.write(json.dumps({"run": "r9", "provider": "prov-a",
-                             "ts": "2026-11-23T10:00:00Z",
-                             "response": "x"}) + "\n")
-    f = []
-    audit(read_events(log, f), f, 3600, 0, 0)
-    assert any(c == "missing-frozen-field" for _, c, _ in f), f
+        # missing frozen fields
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"run": "r9", "provider": "prov-a",
+                                 "ts": "2026-11-23T10:00:00Z",
+                                 "response": "x"}) + "\n")
+        f = []
+        audit(read_events(log, f), f, 3600, 0, 0)
+        assert any(c == "missing-frozen-field" for _, c, _ in f), f
 
-    # honest vs overstated uptime claims over three hour-buckets
-    with open(log, "w") as fh:
-        fh.write(ev("r1", "2026-11-23T10:00:00Z", "P", 1, "a") + "\n")
-        fh.write(ev("r1", "2026-11-23T11:00:00Z", "P", 1, "b") + "\n")
-        fh.write(ev("r1", "2026-11-23T12:00:00Z", "P", 1, "c") + "\n")
-    with open(claims, "w") as fh:
-        json.dump({"prov-a": {"uptime_pct": 92.0}}, fh)
-    assert main([log, "--claims", claims]) == 0, "honest claim passes"
-    with open(claims, "w") as fh:
-        json.dump({"prov-a": {"uptime_pct": 99.0,
-                              "responses_per_hour": 1.0}}, fh)
-    assert main([log, "--claims", claims]) == 0, \
-        "100% observed meets a 99% claim"
-    # throughput 2 responses over 2.5h = 0.8/h
-    with open(log, "w") as fh:
-        fh.write(ev("r1", "2026-11-23T10:00:00Z", "P", 1, "a") + "\n")
-        fh.write(ev("r1", "2026-11-23T12:30:00Z", "P", 1, "b") + "\n")
-    f = []
-    s = audit(read_events(log, f), f, 3600, 0, 0)["prov-a/r1"]
-    assert abs(s["uptime_pct"] - 200.0 / 3) < 1e-3, s
-    assert abs(s["responses_per_hour"] - 0.8) < 1e-6, s
-    with open(claims, "w") as fh:
-        json.dump({"prov-a": {"responses_per_hour": 100}}, fh)
-    rc = main([log, "--claims", claims])
-    assert rc == 1, "overstated throughput must FAIL"
-    f = []
-    check_claims({"prov-a/r1": s},
-                 {"prov-a": {"responses_per_hour": 100}}, f, 1.0)
-    assert any(c == "throughput-claim-overstated" for _, c, _ in f), f
-    with open(claims, "w") as fh:
-        json.dump({"prov-a": {"uptime_pct": 92.0}}, fh)
-    rc = main([log, "--claims", claims])
-    assert rc == 1, "66.7% observed against a 92% claim must FAIL"
-    f = []
-    check_claims({"prov-a/r1": s}, {"prov-a": {"uptime_pct": 92.0}},
-                 f, 1.0)
-    assert any(c == "uptime-claim-overstated" for _, c, _ in f), f
-    # gap / latency / seed-collision verdicts
-    with open(log, "w") as fh:
-        fh.write(ev("r1", "2026-11-23T10:00:00Z", "P", 1, "a",
-                    latency_ms=9500) + "\n")
-        fh.write(ev("r2", "2026-11-23T13:00:01Z", "P", 1, "b") + "\n")
-    rc = main([log, "--max-gap-s", "3600", "--max-latency-ms", "9000"])
-    assert rc == 1, "gap and latency verdicts fire"
-    with open(log, "w") as fh:
-        fh.write(ev("r1", "2026-11-23T10:00:00Z", "P", 7, "a") + "\n")
-        fh.write(ev("r2", "2026-11-23T11:00:00Z", "Q", 7, "b") + "\n")
-    f = []
-    audit(read_events(log, f), f, 3600, 0, 0)
-    assert any(c == "seed-collision" for _, c, _ in f), f
-    # missing frozen fields
-    with open(log, "w") as fh:
-        fh.write(json.dumps({"run": "r9", "provider": "prov-a",
-                             "ts": "2026-11-23T10:00:00Z",
-                             "response": "x"}) + "\n")
-    f = []
-    audit(read_events(log, f), f, 3600, 0, 0)
-    assert any(c == "missing-frozen-field" for _, c, _ in f), f
-    # claims naming an unseen provider; malformed lines; missing file
-    with open(claims, "w") as fh:
-        json.dump({"prov-z": {"uptime_pct": 90.0}}, fh)
-    f = []
-    check_claims({"prov-a/r1": s}, {"prov-z": {"uptime_pct": 90.0}},
-                 f, 1.0)
-    assert any(c == "claim-without-evidence" for _, c, _ in f), f
-    with open(log, "w") as fh:
-        fh.write("{oops\n" + ev("r1", "2026-11-23T10:00:00Z", "P",
-                               1, "a") + "\n")
-    assert main([log]) == 1, "malformed line is a finding"
-    assert main(["nope.jsonl"]) == 2, "missing file is usage/IO"
-    assert main([log, "--interval-s", "0"]) == 2, "bad interval"
-    assert main([log, "--verify", "deadbeef"]) == 1, "head mismatch"
-    emit = os.path.join(tmp, "emit.jsonl")
-    assert main([log, "--emit", emit]) == 1
-    lines = [json.loads(l) for l in open(emit)]
-    assert lines and lines[0]["provider"] == "prov-a", lines
+        # honest vs overstated uptime claims over three hour-buckets
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write(ev("r1", "2026-11-23T10:00:00Z", "P", 1, "a") + "\n")
+            fh.write(ev("r1", "2026-11-23T11:00:00Z", "P", 1, "b") + "\n")
+            fh.write(ev("r1", "2026-11-23T12:00:00Z", "P", 1, "c") + "\n")
+        with open(claims, "w", encoding="utf-8") as fh:
+            json.dump({"prov-a": {"uptime_pct": 92.0}}, fh)
+        assert main([log, "--claims", claims]) == 0, "honest claim passes"
+        with open(claims, "w", encoding="utf-8") as fh:
+            json.dump({"prov-a": {"uptime_pct": 99.0,
+                                  "responses_per_hour": 1.0}}, fh)
+        assert main([log, "--claims", claims]) == 0, \
+            "100% observed meets a 99% claim"
+        # throughput 2 responses over 2.5h = 0.8/h
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write(ev("r1", "2026-11-23T10:00:00Z", "P", 1, "a") + "\n")
+            fh.write(ev("r1", "2026-11-23T12:30:00Z", "P", 1, "b") + "\n")
+        f = []
+        s = audit(read_events(log, f), f, 3600, 0, 0)["prov-a/r1"]
+        assert abs(s["uptime_pct"] - 200.0 / 3) < 1e-3, s
+        assert abs(s["responses_per_hour"] - 0.8) < 1e-6, s
+        with open(claims, "w", encoding="utf-8") as fh:
+            json.dump({"prov-a": {"responses_per_hour": 100}}, fh)
+        rc = main([log, "--claims", claims])
+        assert rc == 1, "overstated throughput must FAIL"
+        f = []
+        check_claims({"prov-a/r1": s},
+                     {"prov-a": {"responses_per_hour": 100}}, f, 1.0)
+        assert any(c == "throughput-claim-overstated" for _, c, _ in f), f
+        with open(claims, "w", encoding="utf-8") as fh:
+            json.dump({"prov-a": {"uptime_pct": 92.0}}, fh)
+        rc = main([log, "--claims", claims])
+        assert rc == 1, "66.7% observed against a 92% claim must FAIL"
+        f = []
+        check_claims({"prov-a/r1": s}, {"prov-a": {"uptime_pct": 92.0}},
+                     f, 1.0)
+        assert any(c == "uptime-claim-overstated" for _, c, _ in f), f
+        # gap / latency / seed-collision verdicts
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write(ev("r1", "2026-11-23T10:00:00Z", "P", 1, "a",
+                        latency_ms=9500) + "\n")
+            fh.write(ev("r2", "2026-11-23T13:00:01Z", "P", 1, "b") + "\n")
+        rc = main([log, "--max-gap-s", "3600", "--max-latency-ms", "9000"])
+        assert rc == 1, "gap and latency verdicts fire"
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write(ev("r1", "2026-11-23T10:00:00Z", "P", 7, "a") + "\n")
+            fh.write(ev("r2", "2026-11-23T11:00:00Z", "Q", 7, "b") + "\n")
+        f = []
+        audit(read_events(log, f), f, 3600, 0, 0)
+        assert any(c == "seed-collision" for _, c, _ in f), f
+        # missing frozen fields
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"run": "r9", "provider": "prov-a",
+                                 "ts": "2026-11-23T10:00:00Z",
+                                 "response": "x"}) + "\n")
+        f = []
+        audit(read_events(log, f), f, 3600, 0, 0)
+        assert any(c == "missing-frozen-field" for _, c, _ in f), f
+        # claims naming an unseen provider; malformed lines; missing file
+        with open(claims, "w", encoding="utf-8") as fh:
+            json.dump({"prov-z": {"uptime_pct": 90.0}}, fh)
+        f = []
+        check_claims({"prov-a/r1": s}, {"prov-z": {"uptime_pct": 90.0}},
+                     f, 1.0)
+        assert any(c == "claim-without-evidence" for _, c, _ in f), f
+        with open(log, "w", encoding="utf-8") as fh:
+            fh.write("{oops\n" + ev("r1", "2026-11-23T10:00:00Z", "P",
+                                   1, "a") + "\n")
+        assert main([log]) == 1, "malformed line is a finding"
+        assert main(["nope.jsonl"]) == 2, "missing file is usage/IO"
+        assert main([log, "--interval-s", "0"]) == 2, "bad interval"
+        assert main([log, "--verify", "deadbeef"]) == 1, "head mismatch"
+        emit = os.path.join(tmp, "emit.jsonl")
+        assert main([log, "--emit", emit]) == 1
+        with open(emit, encoding="utf-8") as fh:
+            lines = [json.loads(l) for l in fh]
+        assert lines and lines[0]["provider"] == "prov-a", lines
     print("OK parity-freeze-audit: frozen prompt+seed digests, chained "
           "response hashes (edit/order sensitive), bucketed uptime and "
           "responses/hour vs claims with tolerance, drift/seed-collision"

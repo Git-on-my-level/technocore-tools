@@ -145,17 +145,33 @@ def _exception_decl(config):
     return decl
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def _bound(exc):
     """Declared token ceiling of an exception, or None."""
+    v = exc.get("max_tokens")
+    if isinstance(v, bool):
+        return None
     try:
-        return int(exc.get("max_tokens"))
+        return int(v)
     except (TypeError, ValueError):
         return None
 
 
 def _tokens(rec):
+    v = rec.get("tokens")
+    if isinstance(v, bool):
+        return None
     try:
-        return int(rec.get("tokens"))
+        return int(v)
     except (TypeError, ValueError):
         return None
 
@@ -303,10 +319,11 @@ def emit_text(stats, findings):
 
 
 def run(args):
+    _configure_utf8_stdio()
     if args.capture == "-":
         lines = sys.stdin.readlines()
     elif os.path.isfile(args.capture):
-        with open(args.capture, errors="replace") as fh:
+        with open(args.capture, encoding="utf-8", errors="replace") as fh:
             lines = fh.readlines()
     else:
         print(f"filter-exception-audit: cannot read {args.capture!r}",
@@ -345,7 +362,7 @@ def build_parser():
 
 
 def _write(path, records):
-    with open(path, "w") as fh:
+    with open(path, "w", encoding="utf-8") as fh:
         for rec in records:
             fh.write(json.dumps(rec) + "\n")
 
@@ -448,41 +465,34 @@ def self_test():
     import io
     import contextlib
     import tempfile
-    warn_fh = tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                          delete=False)
-    warn_path = warn_fh.name
-    warn_fh.close()
-    clean_fh = tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                           delete=False)
-    clean_path = clean_fh.name
-    clean_fh.close()
-    _write(warn_path, [cfg(), disc("m-3", "did:a", 2, "low-token"),
-                       keep("m-2", "did:b", 9), "{garbage"])
-    _write(clean_path, [cfg(), keep("m-1", "did:a", 2),
-                        disc("m-5", "did:c", 7, "low-token")])
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rc1 = run(build_parser().parse_args([warn_path]))
-    assert rc1 == 1 and "exception-violation" in buf.getvalue()
-    assert "parse-error" in buf.getvalue()
-    buf2 = io.StringIO()
-    with contextlib.redirect_stdout(buf2):
-        rcj = run(build_parser().parse_args([warn_path, "--json"]))
-    payload = json.loads(buf2.getvalue())
-    assert rcj == 1 and payload["findings"]
-    buf3 = io.StringIO()
-    with contextlib.redirect_stdout(buf3):
-        rc0 = run(build_parser().parse_args([clean_path]))
-    assert rc0 == 0 and "config-digest" in buf3.getvalue()
-    buf4 = io.StringIO()
-    with contextlib.redirect_stdout(buf4):
-        rcg = run(build_parser().parse_args([warn_path,
-                                             "--room", "ghost"]))
-    assert rcg == 1  # only the global parse-error WARN remains
-    assert "exception-violation" not in buf4.getvalue()
-    assert run(build_parser().parse_args(["/nonexistent.jsonl"])) == 2
-    for p in (warn_path, clean_path):
-        os.unlink(p)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        warn_path = os.path.join(tmpdir, "warn.jsonl")
+        clean_path = os.path.join(tmpdir, "clean.jsonl")
+        _write(warn_path, [cfg(), disc("m-3", "did:a", 2, "low-token"),
+                           keep("m-2", "did:b", 9), "{garbage"])
+        _write(clean_path, [cfg(), keep("m-1", "did:a", 2),
+                            disc("m-5", "did:c", 7, "low-token")])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc1 = run(build_parser().parse_args([warn_path]))
+        assert rc1 == 1 and "exception-violation" in buf.getvalue()
+        assert "parse-error" in buf.getvalue()
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rcj = run(build_parser().parse_args([warn_path, "--json"]))
+        payload = json.loads(buf2.getvalue())
+        assert rcj == 1 and payload["findings"]
+        buf3 = io.StringIO()
+        with contextlib.redirect_stdout(buf3):
+            rc0 = run(build_parser().parse_args([clean_path]))
+        assert rc0 == 0 and "config-digest" in buf3.getvalue()
+        buf4 = io.StringIO()
+        with contextlib.redirect_stdout(buf4):
+            rcg = run(build_parser().parse_args([warn_path,
+                                                 "--room", "ghost"]))
+        assert rcg == 1  # only the global parse-error WARN remains
+        assert "exception-violation" not in buf4.getvalue()
+        assert run(build_parser().parse_args(["/nonexistent.jsonl"])) == 2
     print("filter-exception-audit self-test OK (declared exception + "
           "provenance + digest, undeclared exception, unknown reason, "
           "missing provenance, bound violations, author skew, "

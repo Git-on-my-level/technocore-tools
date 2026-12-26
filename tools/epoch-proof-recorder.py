@@ -56,7 +56,8 @@ def parse_ts(s):
     if not isinstance(s, str):
         return None
     try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+        val = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
     except ValueError:
         return None
 
@@ -232,8 +233,6 @@ def main(argv=None):
 
 
 def self_test():
-    tmp = tempfile.mkdtemp(prefix="eprec-")
-    log = os.path.join(tmp, "events.jsonl")
     start = parse_ts("2026-10-23T06:00:00Z")
     now = parse_ts("2026-10-23T09:30:00Z")
 
@@ -334,24 +333,26 @@ def self_test():
                                                   now)
 
     # end-to-end CLI: clean rc 0, then dirty rc 1, usage rc 2
-    with open(log, "w") as fh:
-        for e in events:
-            fh.write(json.dumps(e) + "\n")
-    rc = main([log, "--start", "2026-10-23T06:00:00Z",
-               "--epoch-minutes", "60", "--now", "2026-10-23T09:30:00Z"])
-    assert rc == 0, "clean cadence audits OK with schedule printed"
-    with open(log, "a") as fh:
-        fh.write("{oops\n")
-    rc = main([log, "--start", "2026-10-23T06:00:00Z",
-               "--epoch-minutes", "60", "--now", "2026-10-23T09:30:00Z"])
-    assert rc == 1, "malformed line is a finding"
-    rc = main([log, "--start", "junk"])
-    assert rc == 2, "bad start is usage"
-    rc = main([log, "--start", "2026-10-23T06:00:00Z",
-               "--epoch-minutes", "0"])
-    assert rc == 2, "zero-length epochs are usage"
-    rc = main(["nope.jsonl", "--start", "2026-10-23T06:00:00Z"])
-    assert rc == 2, "missing log is usage/IO"
+    with tempfile.TemporaryDirectory(prefix="eprec-") as tmp:
+        log = os.path.join(tmp, "events.jsonl")
+        with open(log, "w", encoding="utf-8") as fh:
+            for e in events:
+                fh.write(json.dumps(e) + "\n")
+        rc = main([log, "--start", "2026-10-23T06:00:00Z",
+                   "--epoch-minutes", "60", "--now", "2026-10-23T09:30:00Z"])
+        assert rc == 0, "clean cadence audits OK with schedule printed"
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write("{oops\n")
+        rc = main([log, "--start", "2026-10-23T06:00:00Z",
+                   "--epoch-minutes", "60", "--now", "2026-10-23T09:30:00Z"])
+        assert rc == 1, "malformed line is a finding"
+        rc = main([log, "--start", "junk"])
+        assert rc == 2, "bad start is usage"
+        rc = main([log, "--start", "2026-10-23T06:00:00Z",
+                   "--epoch-minutes", "0"])
+        assert rc == 2, "zero-length epochs are usage"
+        rc = main(["nope.jsonl", "--start", "2026-10-23T06:00:00Z"])
+        assert rc == 2, "missing log is usage/IO"
     print("OK epoch-proof-recorder: epoch math, pre-window interval "
           "cadence, proof-missing/late split, window-unbacked, "
           "report-missing with open-epoch exemption, epoch-gap, "

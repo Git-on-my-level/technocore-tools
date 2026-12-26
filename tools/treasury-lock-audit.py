@@ -79,11 +79,21 @@ def parse_ann(text):
             "validators": int(vals) if vals else None}
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def load_lines(path):
     """Yield (index, ts_or_None, text). JSONL objects contribute their
     own "ts"; plain lines may lead with an ISO timestamp."""
     out = []
-    with open(path, errors="replace") as fh:
+    with open(path, encoding="utf-8", errors="replace") as fh:
         for i, raw in enumerate(fh):
             line = raw.strip()
             if not line:
@@ -241,6 +251,7 @@ def render_report(rows):
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("file", help="captured announcements (text/JSONL)")
     ap.add_argument("--json", action="store_true", help="JSON export")
@@ -399,7 +410,7 @@ def self_test():
         "[DAO-BADID] treasury audit passed locked",
         "unrelated chatter about bounties",
     ]) + "\n"
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tf:
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", encoding="utf-8", delete=False) as tf:
         tf.write(body)
         path = tf.name
     try:
@@ -421,7 +432,7 @@ def self_test():
     finally:
         os.unlink(path)
     # clean file -> rc 0
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tf:
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", encoding="utf-8", delete=False) as tf:
         tf.write(ev_line + "\n")
         path = tf.name
     try:

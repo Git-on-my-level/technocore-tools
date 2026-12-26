@@ -233,19 +233,19 @@ def self_test():
     assert audit(recs)[0] == audit(recs)[0]
 
     # end-to-end exit codes via main()
-    tmp = os.path.join(os.environ.get("TMPDIR", "/tmp"),
-                       "b64url-audit-selftest.jsonl")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(json.dumps(r) for r in clean) + "\n")
-    quiet = io.StringIO()
-    with contextlib.redirect_stdout(quiet):
-        assert main([tmp]) == 0
-        with open(tmp, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(dirty[0]) + "\nnot json\n")
-        assert main([tmp]) == 1
-        assert main([tmp + ".missing"]) == 2
-        assert main([]) == 2
-    os.unlink(tmp)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="b64url-audit-") as td:
+        tmp = os.path.join(td, "selftest.jsonl")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(json.dumps(r) for r in clean) + "\n")
+        quiet = io.StringIO()
+        with contextlib.redirect_stdout(quiet):
+            assert main([tmp]) == 0
+            with open(tmp, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(dirty[0]) + "\nnot json\n")
+            assert main([tmp]) == 1
+            assert main([tmp + ".missing"]) == 2
+            assert main([]) == 2
     print("base64url-canonical-audit self-test OK")
 
 

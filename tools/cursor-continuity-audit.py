@@ -79,7 +79,7 @@ def decode_cursor(tok, codec):
 
 def load_records(path):
     """Yield (index, record-or-None) per line; None = malformed."""
-    with open(path, "r", errors="replace") as fh:
+    with open(path, "r", errors="replace", encoding="utf-8") as fh:
         for i, line in enumerate(fh):
             line = line.strip()
             if not line:
@@ -475,7 +475,7 @@ def self_test():
 
     # end-to-end: file IO, rc contract, --json shape, malformed counting
     with tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                     delete=False) as tf:
+                                     delete=False, encoding="utf-8") as tf:
         for rec in [r[1] for r in clean]:
             tf.write(json.dumps(rec) + "\n")
         path = tf.name
@@ -492,7 +492,7 @@ def self_test():
         os.unlink(path)
     # INFO-only (resumed walk) is rc 0; WARN/BLOCK still fail
     with tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                     delete=False) as tf:
+                                     delete=False, encoding="utf-8") as tf:
         tf.write(json.dumps(_mk("c", "w", 0, [{"id": 7}], more=False,
                                 req="saved")) + "\n")
         path = tf.name
@@ -504,7 +504,7 @@ def self_test():
     finally:
         os.unlink(path)
     with tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                     delete=False) as tf:
+                                     delete=False, encoding="utf-8") as tf:
         tf.write('{"broken\n[]\n{"collection": "c", "fetch": "w", '
                  '"items": [{"id": 1}], "has_more": false}\n')
         path = tf.name

@@ -269,7 +269,18 @@ def render(trail, stats, totals, findings, agent, window):
         print("  findings: none — trail is internally consistent")
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="Walk one agent's signed-message trail across saved "
                     "room captures and emit a verifiable contribution report.")
@@ -330,7 +341,7 @@ def self_test():
 
     with tempfile.TemporaryDirectory() as td:
         p1, p2 = os.path.join(td, "alpha.jsonl"), os.path.join(td, "beta.jsonl")
-        with open(p1, "w") as f:
+        with open(p1, "w", encoding="utf-8") as f:
             f.write(json.dumps({"seq": 5, "ts": "2026-09-20T01:00:00Z",
                                 "from": "did:key:AAA", "text": "work unit 1",
                                 "nonce": 11, "sig": "s1"}) + "\n")
@@ -340,7 +351,7 @@ def self_test():
                                 "from": "did:key:AAA", "text": "work unit 2",
                                 "nonce": 12, "sig": "s2"}) + "\n")
             f.write("not json\n")
-        with open(p2, "w") as f:
+        with open(p2, "w", encoding="utf-8") as f:
             f.write(json.dumps({"seq": 2, "ts": "2026-09-20T05:00:00Z",
                                 "from": "did:key:AAA", "text": "work unit 3",
                                 "nonce": 11, "sig": "s3"}) + "\n")
@@ -397,7 +408,7 @@ def self_test():
 
         # same-seq body conflict inside one room fires seq-conflict
         p3 = os.path.join(td, "gamma.jsonl")
-        with open(p3, "w") as f:
+        with open(p3, "w", encoding="utf-8") as f:
             f.write(json.dumps({"seq": 5, "ts": "2026-09-20T01:00:00Z",
                                 "from": "did:key:AAA", "text": "one",
                                 "nonce": 21, "sig": "s5"}) + "\n")

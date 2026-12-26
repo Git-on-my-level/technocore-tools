@@ -169,25 +169,40 @@ def parse_pyproject(text):
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return [], []
-    specs = list(data.get("project", {}).get("dependencies", []))
-    for grp in data.get("project", {}).get(
-            "optional-dependencies", {}).values():
-        specs += grp
+    if not isinstance(data, dict):
+        return [], []
+    proj = data.get("project")
+    proj = proj if isinstance(proj, dict) else {}
+    raw_deps = proj.get("dependencies")
+    specs = list(raw_deps) if isinstance(raw_deps, list) else []
+    opt_deps = proj.get("optional-dependencies")
+    if isinstance(opt_deps, dict):
+        for grp in opt_deps.values():
+            if isinstance(grp, list):
+                specs += grp
     deps = []
     for d in specs:
+        if not isinstance(d, str):
+            continue
         nm, _, ref = d.partition("@")
         deps.append({"name": re.split(r"[\s\[\]<>=!~;]+", nm, 1)[0].strip(),
                      "spec": ref.strip(), "line": 0})
-    poetry = data.get("tool", {}).get("poetry", {})
-    for nm, v in (poetry.get("dependencies") or {}).items():
-        spec = str(v.get("git") or v.get("url") or v.get("path") or "") \
-            if isinstance(v, dict) else \
-            (v if isinstance(v, str) and v.startswith(("git", "http", "/",
-                                                       "../")) else "")
-        deps.append({"name": nm, "spec": spec, "line": 0})
+    tool = data.get("tool")
+    poetry = tool.get("poetry") if isinstance(tool, dict) else {}
+    poetry = poetry if isinstance(poetry, dict) else {}
+    p_deps = poetry.get("dependencies")
+    if isinstance(p_deps, dict):
+        for nm, v in p_deps.items():
+            spec = str(v.get("git") or v.get("url") or v.get("path") or "") \
+                if isinstance(v, dict) else \
+                (v if isinstance(v, str) and v.startswith(("git", "http", "/",
+                                                           "../")) else "")
+            deps.append({"name": nm, "spec": spec, "line": 0})
     src = poetry.get("source") or []
     if isinstance(src, dict):
         src = [src]
+    if not isinstance(src, list):
+        src = []
     regs = [{"url": s["url"], "line": 0} for s in src
             if isinstance(s, dict) and s.get("url")]
     return deps, regs
@@ -198,10 +213,15 @@ def parse_package_json(text):
         data = json.loads(text)
     except json.JSONDecodeError:
         return [], []
+    if not isinstance(data, dict):
+        return [], []
     deps = []
     for sec in ("dependencies", "devDependencies", "optionalDependencies",
                 "resolutions", "overrides"):
-        for i, (nm, v) in enumerate((data.get(sec) or {}).items(), 1):
+        block = data.get(sec)
+        if not isinstance(block, dict):
+            continue
+        for i, (nm, v) in enumerate(block.items(), 1):
             v = str(v)
             spec = v if v.startswith(("git", "http", "file:", "link:",
                                       "workspace:", "../", "./")) else ""
@@ -267,9 +287,26 @@ def scan(paths):
         if os.path.isfile(p):
             files.append(p)
         elif os.path.isdir(p):
-            for root, dirs, names in os.walk(p):
-                dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-                files += [os.path.join(root, n) for n in sorted(names)]
+            real_root = os.path.realpath(p)
+            for root, dirs, names in os.walk(p, followlinks=False):
+                dirs[:] = sorted(
+                    d for d in dirs
+                    if d not in SKIP_DIRS
+                    and not os.path.islink(os.path.join(root, d))
+                )
+                for n in sorted(names):
+                    full = os.path.join(root, n)
+                    if os.path.islink(full):
+                        real_f = os.path.realpath(full)
+                        try:
+                            within = os.path.commonpath([real_root, real_f]) == real_root
+                        except ValueError:
+                            within = False
+                        if not within:
+                            print(f"dep-blindspot: skipping symlink outside repo: {full}",
+                                  file=sys.stderr)
+                            continue
+                    files.append(full)
         else:
             print(f"dep-blindspot: {p}: not found", file=sys.stderr)
     base = paths[0] if len(paths) == 1 and os.path.isdir(paths[0]) else "."
@@ -421,7 +458,7 @@ def self_test():
     with tempfile.TemporaryDirectory() as td:
         os.makedirs(os.path.join(td, "vendor"))
         for name, text in fixtures.items():
-            with open(os.path.join(td, name), "w") as fh:
+            with open(os.path.join(td, name), "w", encoding="utf-8") as fh:
                 fh.write(text)
         findings, registries = scan([td])
         got = {(f["manifest"], f["name"]): f["verdict"] for f in findings}
@@ -446,7 +483,18 @@ def self_test():
     print(f"self-test OK ({checks} assertions)")
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main():
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="Flag dependency sources an audit cannot reach (private "
                     "repos, closed-source hosts, local paths, private "
@@ -491,5 +539,9 @@ if __name__ == "__main__":
     try:
         main()
     except BrokenPipeError:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
         raise SystemExit(0)

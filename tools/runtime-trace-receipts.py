@@ -46,9 +46,10 @@ import hashlib
 import hmac
 import json
 import os
+import stat
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 
 FAIL, WARN = "FAIL", "WARN"
 
@@ -68,11 +69,46 @@ def parse_key(hexkey):
         return None
 
 
+def _atomic_write_text(path, content):
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    try:
+        st = os.lstat(target)
+        mode = stat.S_IMODE(st.st_mode) if not stat.S_ISLNK(st.st_mode) else None
+    except FileNotFoundError:
+        mode = None
+    if mode is None:
+        u = os.umask(0o077)
+        os.umask(u)
+        mode = 0o666 & ~u
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent,
+            prefix=f".{os.path.basename(target)}.", suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def parse_ts(s):
     if not isinstance(s, str):
         return None
     try:
-        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+        val = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
     except ValueError:
         return None
 
@@ -218,8 +254,16 @@ def verify_file(path, key):
             continue
         checked += 1
         items = [rec["trace"]] if "trace" in rec else []
-        items += rec.get("tokens", [])
+        raw_tokens = rec.get("tokens", [])
+        if isinstance(raw_tokens, list):
+            items += raw_tokens
+        else:
+            bad.append(f"line {n}: tokens is not a list")
         for item in items:
+            if not isinstance(item, dict):
+                bad.append(f"line {n}: receipt item is not an object")
+                continue
+            item = dict(item)
             sig = item.pop("sig", None)
             body = {k: v for k, v in item.items() if k != "kind"}
             if not verify_sig(canonical(body), sig, key):
@@ -270,9 +314,15 @@ def main(argv=None):
         return 2
     steps, tokens, badlines = [], [], []
     for n, rec in read_jsonl(args.trace):
-        (steps if rec is not None else badlines).append(rec or n)
+        if rec is not None:
+            steps.append(rec)
+        else:
+            badlines.append(n)
     for n, rec in read_jsonl(args.tokens):
-        (tokens if rec is not None else badlines).append(rec or n)
+        if rec is not None:
+            tokens.append(rec)
+        else:
+            badlines.append(n)
     findings, trcpt, tokr = audit(steps, tokens, now, key)
     for n in badlines:
         findings.append((WARN, "malformed-line", f"line {n} not JSON"))
@@ -283,103 +333,105 @@ def main(argv=None):
     for sev, code, detail in findings:
         print(f"  {sev} {code}: {detail}")
     if args.emit:
-        with open(args.emit, "w", encoding="utf-8") as fh:
-            fh.write(emit_line(trcpt, tokr) + "\n")
-    return 1 if any(f[0] == FAIL for f in findings) else \
-        (1 if findings else 0)
+        try:
+            _atomic_write_text(args.emit, emit_line(trcpt, tokr) + "\n")
+        except OSError as exc:
+            print(f"cannot write --emit: {exc}", file=sys.stderr)
+            return 2
+    return 1 if findings else 0
 
 
 def self_test():
-    tmp = tempfile.mkdtemp(prefix="rtrec-")
-    trace = os.path.join(tmp, "trace.jsonl")
-    tokens = os.path.join(tmp, "tokens.jsonl")
-    emitted = os.path.join(tmp, "receipts.jsonl")
-    key = parse_key("aa" * 32)
-    now = parse_ts("2026-10-23T12:00:00Z")
-    assert key is not None and parse_key("zz") is None
-    assert parse_ts("2026-10-23T12:00:00Z") == now
+    with tempfile.TemporaryDirectory(prefix="rtrec-") as tmp:
+        trace = os.path.join(tmp, "trace.jsonl")
+        tokens = os.path.join(tmp, "tokens.jsonl")
+        emitted = os.path.join(tmp, "receipts.jsonl")
+        key = parse_key("aa" * 32)
+        now = parse_ts("2026-10-23T12:00:00Z")
+        assert key is not None and parse_key("zz") is None
+        assert parse_ts("2026-10-23T12:00:00Z") == now
 
-    steps = [{"step": 0, "op": "gas_price_lookup", "detail": {"wei": 7}},
-             {"step": 1, "op": "sign", "detail": {"bytes": 32}},
-             {"step": 2, "op": "report", "detail": {}}]
-    chain, head = step_chain(steps)
-    assert len(chain) == 3 and chain[-1] == head, chain
-    # chain is order- and content-sensitive; canonical kills key order
-    assert step_chain(list(reversed(steps)))[1] != head
-    assert step_chain([{"op": "sign", "detail": {"bytes": 32},
-                        "step": 1}] + steps[:1])[1] != head
-    rcpt = trace_receipt(steps, key)
-    body = canonical({"trace_id": rcpt["trace_id"], "steps": 3})
-    assert rcpt["steps"] == 3 and verify_sig(body, rcpt["sig"], key)
-    assert not verify_sig(body, rcpt["sig"] + "0", key)
-    assert not verify_sig("tampered", rcpt["sig"], key)
+        steps = [{"step": 0, "op": "gas_price_lookup", "detail": {"wei": 7}},
+                 {"step": 1, "op": "sign", "detail": {"bytes": 32}},
+                 {"step": 2, "op": "report", "detail": {}}]
+        chain, head = step_chain(steps)
+        assert len(chain) == 3 and chain[-1] == head, chain
+        # chain is order- and content-sensitive; canonical kills key order
+        assert step_chain(list(reversed(steps)))[1] != head
+        assert step_chain([{"op": "sign", "detail": {"bytes": 32},
+                            "step": 1}] + steps[:1])[1] != head
+        rcpt = trace_receipt(steps, key)
+        body = canonical({"trace_id": rcpt["trace_id"], "steps": 3})
+        assert rcpt["steps"] == 3 and verify_sig(body, rcpt["sig"], key)
+        assert not verify_sig(body, rcpt["sig"] + "0", key)
+        assert not verify_sig("tampered", rcpt["sig"], key)
 
-    tok = {"tok": "t1", "bearer": "payer", "capability": "gas-read",
-           "issued": "2026-10-20T00:00:00Z",
-           "expires": "2026-10-25T00:00:00Z", "max_uses": 10, "uses": 3}
-    assert token_verdict(tok, now) == "ok"
-    late = dict(tok, expires="2026-10-23T11:59:59Z")
-    early = dict(tok, issued="2026-10-24T00:00:00Z")
-    hot = dict(tok, uses=11)
-    nose = {k: v for k, v in tok.items() if k != "expires"}
-    mangled = dict(tok, max_uses="many")
-    assert token_verdict(late, now) == "expired"
-    assert token_verdict(early, now) == "not-yet-valid"
-    assert token_verdict(hot, now) == "over-use"
-    assert token_verdict(nose, now) == "no-expiry"
-    assert token_verdict(mangled, now) == "malformed"
-    assert token_verdict("junk", now) == "malformed"
+        tok = {"tok": "t1", "bearer": "payer", "capability": "gas-read",
+               "issued": "2026-10-20T00:00:00Z",
+               "expires": "2026-10-25T00:00:00Z", "max_uses": 10, "uses": 3}
+        assert token_verdict(tok, now) == "ok"
+        late = dict(tok, expires="2026-10-23T11:59:59Z")
+        early = dict(tok, issued="2026-10-24T00:00:00Z")
+        hot = dict(tok, uses=11)
+        nose = {k: v for k, v in tok.items() if k != "expires"}
+        mangled = dict(tok, max_uses="many")
+        assert token_verdict(late, now) == "expired"
+        assert token_verdict(early, now) == "not-yet-valid"
+        assert token_verdict(hot, now) == "over-use"
+        assert token_verdict(nose, now) == "no-expiry"
+        assert token_verdict(mangled, now) == "malformed"
+        assert token_verdict("junk", now) == "malformed"
 
-    findings, trcpt2, tokr = audit(steps, [tok], now, key)
-    assert not findings and trcpt2["trace_id"] == head, findings
-    assert tokr[0][0] == "ok" and len(tokr[0][2]) == 64, tokr
+        findings, trcpt2, tokr = audit(steps, [tok], now, key)
+        assert not findings and trcpt2["trace_id"] == head, findings
+        assert tokr[0][0] == "ok" and len(tokr[0][2]) == 64, tokr
 
-    findings2, _, _ = audit(steps, [late, hot, nose, mangled], now, key)
-    codes = {f[1] for f in findings2}
-    assert {"expired-token", "over-use-token", "no-expiry",
-            "malformed-token"} <= codes, findings2
+        findings2, _, _ = audit(steps, [late, hot, nose, mangled], now, key)
+        codes = {f[1] for f in findings2}
+        assert {"expired-token", "over-use-token", "no-expiry",
+                "malformed-token"} <= codes, findings2
 
-    # verdict is inside the signed body: flipping it breaks the sig
-    body = {"tok": "t1", "verdict": "ok"}
-    sig = sign(canonical(body), key)
-    assert verify_sig(canonical(body), sig, key)
-    assert not verify_sig(canonical({"tok": "t1",
-                                     "verdict": "expired"}), sig, key)
+        # verdict is inside the signed body: flipping it breaks the sig
+        body = {"tok": "t1", "verdict": "ok"}
+        sig = sign(canonical(body), key)
+        assert verify_sig(canonical(body), sig, key)
+        assert not verify_sig(canonical({"tok": "t1",
+                                         "verdict": "expired"}), sig, key)
 
-    # trace order findings
-    f3 = trace_findings([{"step": 1, "op": "a"}, {"step": 1, "op": "b"},
-                         {"step": 0, "op": "c"}])
-    assert {c for _, c, _ in f3} == {"step-order"}, f3
-    f4 = trace_findings([{"step": 0}])
-    assert f4 and f4[0][1] == "malformed-step", f4
+        # trace order findings
+        f3 = trace_findings([{"step": 1, "op": "a"}, {"step": 1, "op": "b"},
+                             {"step": 0, "op": "c"}])
+        assert {c for _, c, _ in f3} == {"step-order"}, f3
+        f4 = trace_findings([{"step": 0}])
+        assert f4 and f4[0][1] == "malformed-step", f4
 
-    # end-to-end: clean audit emits receipts that verify back
-    with open(trace, "w") as fh:
-        for s in steps:
-            fh.write(json.dumps(s) + "\n")
-    with open(tokens, "w") as fh:
-        fh.write(json.dumps(tok) + "\n")
-    rc = main([trace, tokens, "--key", "aa" * 32,
-               "--now", "2026-10-23T12:00:00Z", "--emit", emitted])
-    assert rc == 0, "clean trace + token audits OK"
-    rc = main(["--verify", emitted, "--key", "aa" * 32])
-    assert rc == 0, "emitted receipts verify under the same key"
-    rc = main(["--verify", emitted, "--key", "bb" * 32])
-    assert rc == 1, "receipts must not verify under a wrong key"
+        # end-to-end: clean audit emits receipts that verify back
+        with open(trace, "w", encoding="utf-8") as fh:
+            for s in steps:
+                fh.write(json.dumps(s) + "\n")
+        with open(tokens, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(tok) + "\n")
+        rc = main([trace, tokens, "--key", "aa" * 32,
+                   "--now", "2026-10-23T12:00:00Z", "--emit", emitted])
+        assert rc == 0, "clean trace + token audits OK"
+        rc = main(["--verify", emitted, "--key", "aa" * 32])
+        assert rc == 0, "emitted receipts verify under the same key"
+        rc = main(["--verify", emitted, "--key", "bb" * 32])
+        assert rc == 1, "receipts must not verify under a wrong key"
 
-    # dirty inputs: expired token + malformed line -> rc 1
-    with open(tokens, "a") as fh:
-        fh.write(json.dumps(late) + "\n")
-        fh.write("{oops\n")
-    rc = main([trace, tokens, "--key", "aa" * 32,
-               "--now", "2026-10-23T12:00:00Z"])
-    assert rc == 1, "expired token and malformed line are findings"
-    rc = main([trace, "nope.jsonl", "--key", "aa" * 32])
-    assert rc == 2, "missing ledger is usage/IO"
-    rc = main([trace, tokens, "--key", "nothex"])
-    assert rc == 2, "bad key is usage"
-    rc = main([trace, tokens, "--key", "aa" * 32, "--now", "junk"])
-    assert rc == 2, "bad --now is usage"
+        # dirty inputs: expired token + malformed line -> rc 1
+        with open(tokens, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(late) + "\n")
+            fh.write("{oops\n")
+        rc = main([trace, tokens, "--key", "aa" * 32,
+                   "--now", "2026-10-23T12:00:00Z"])
+        assert rc == 1, "expired token and malformed line are findings"
+        rc = main([trace, "nope.jsonl", "--key", "aa" * 32])
+        assert rc == 2, "missing ledger is usage/IO"
+        rc = main([trace, tokens, "--key", "nothex"])
+        assert rc == 2, "bad key is usage"
+        rc = main([trace, tokens, "--key", "aa" * 32, "--now", "junk"])
+        assert rc == 2, "bad --now is usage"
     print("OK runtime-trace-receipts: chained digests (order/content "
           "sensitive), HMAC receipts verify/tamper-reject, verdict "
           "inside signed body, all six token verdicts, step-order, "

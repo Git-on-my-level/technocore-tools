@@ -53,7 +53,6 @@ import json
 import sys
 from datetime import datetime, timezone
 
-SEVS = ("BLOCK", "WARN", "INFO")
 _WIN = {"y": 365 * 86400, "d": 86400, "h": 3600, "m": 60, "s": 1}
 
 
@@ -325,9 +324,11 @@ def main(argv=None):
             return 2
     else:
         fh = sys.stdin
-    ops, claims, schedules, bad = parse_records(fh)
-    if fh is not sys.stdin:
-        fh.close()
+    try:
+        ops, claims, schedules, bad = parse_records(fh)
+    finally:
+        if fh is not sys.stdin:
+            fh.close()
     ref = parse_ts(args.now) if args.now else None
     if ref is None:
         ref = max([r["ts"] for r in ops] + [c["ts"] for c in claims]
@@ -468,7 +469,7 @@ def self_test():
     assert "no claim anomalies" in report(fC, bC, tC, 20)
     # CLI smoke: file input, rc 1 with findings, rc 0 clean, rc 2 missing
     import tempfile, os
-    with tempfile.NamedTemporaryFile("w", suffix=".jsonl",
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", encoding="utf-8",
                                      delete=False) as tf:
         tf.write("\n".join(lines))
         path = tf.name
@@ -477,7 +478,7 @@ def self_test():
         assert rc == 1
         rc = main(["--json", path])
         assert rc == 1
-        with open(path, "w") as tf:
+        with open(path, "w", encoding="utf-8") as tf:
             tf.write("\n".join(clean))
         assert main([path]) == 0
         assert main(["/nonexistent/op-claim.jsonl"]) == 2

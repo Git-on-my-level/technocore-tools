@@ -58,9 +58,10 @@ import html
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 
 GENESIS = "0" * 64
 EXAMPLES = 8                # max examples kept per anomaly class
@@ -76,11 +77,56 @@ def canonical(rec):
                       separators=(",", ":"))
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _atomic_write_text(path, content):
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    try:
+        st = os.lstat(target)
+        mode = stat.S_IMODE(st.st_mode) if not stat.S_ISLNK(st.st_mode) else None
+    except FileNotFoundError:
+        mode = None
+    if mode is None:
+        u = os.umask(0o077)
+        os.umask(u)
+        mode = 0o666 & ~u
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent,
+            prefix=f".{os.path.basename(target)}.", suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def parse_ts(ts):
     if not isinstance(ts, str) or not ts:
         return None
     try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        val = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
     except ValueError:
         return None
 
@@ -115,16 +161,22 @@ def analyze(path):
             try:
                 rec = json.loads(s)
                 d = hashlib.sha256(canonical(rec).encode()).digest()
+                parsed_json = True
             except ValueError:
                 r["unparsable"] += 1
                 note("ts", f"line {i}: not JSON")
                 rec, d = None, hashlib.sha256(raw.encode()).digest()
+                parsed_json = False
             head = hashlib.sha256(head + d).digest()
             blob += d
-            if rec is None:
+            if not isinstance(rec, dict):
+                if parsed_json:
+                    r["unparsable"] += 1
+                    note("ts", f"line {i}: not a JSON object")
                 continue
             seq, ts, who = rec.get("seq"), rec.get("ts"), rec.get("from")
-            if isinstance(seq, int) and isinstance(last_seq, int):
+            seq_is_int = isinstance(seq, int) and not isinstance(seq, bool)
+            if seq_is_int and isinstance(last_seq, int):
                 if seq == last_seq:
                     r["seq"]["duplicates"] += 1
                     note("seq", f"line {i}: seq {seq} repeats")
@@ -134,8 +186,8 @@ def analyze(path):
                 elif seq > last_seq + 1:
                     r["seq"]["gaps"] += 1
                     note("seq", f"line {i}: seq jumps {last_seq}->{seq}")
-            if isinstance(seq, int) or last_seq is None:
-                last_seq = seq if isinstance(seq, int) else last_seq
+            if seq_is_int:
+                last_seq = seq
             dt = parse_ts(ts)
             if dt is None:
                 if ts is not None:
@@ -151,7 +203,7 @@ def analyze(path):
             if isinstance(who, str):
                 sc[who] = sc.get(who, 0) + 1
             nonce = rec.get("nonce")
-            if isinstance(who, str) and isinstance(nonce, int):
+            if isinstance(who, str) and isinstance(nonce, int) and not isinstance(nonce, bool):
                 prev = last_nonce.get(who)
                 if prev is not None and nonce <= prev:
                     r["nonce"]["regressions"] += 1
@@ -198,14 +250,18 @@ def check_seal(path, seal):
 
 def check_attest(path, attest):
     """Digest agreement with an offline-verify attestation. -> verdict."""
+    h = hashlib.sha256()
+    size = 0
     try:
-        data = open(path, "rb").read()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+                size += len(chunk)
     except OSError:
         return {"status": "UNREADABLE", "detail": "cannot read file"}
     if not isinstance(attest, dict) or "sha256" not in attest:
         return {"status": "UNREADABLE", "detail": "attest format"}
-    ok = hashlib.sha256(data).hexdigest() == attest["sha256"] \
-        and attest.get("bytes") in (None, len(data))
+    ok = h.hexdigest() == attest["sha256"] and attest.get("bytes") in (None, size)
     return {"status": "MATCH" if ok else "MISMATCH",
             "detail": "" if ok else "file changed since attestation "
             "(re-run offline-verify.py for the signature verdict)"}
@@ -302,7 +358,7 @@ no scripts run, room content escaped as data.</p>
 <h2>Template floods</h2><table>{rows_of(a["top_templates"])}</table>
 <h2>Machine-readable proof</h2>
 <script type="application/json" id="audit-proof">
-{json.dumps(p, ensure_ascii=False, indent=1)}
+{json.dumps(p, ensure_ascii=False, indent=1).replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")}
 </script>
 <p>Verify independently: recompute with audit-chain.py / offline-verify.py —
 the chain head and merkle root above anchor the exact bytes of the export.</p>
@@ -310,96 +366,100 @@ the chain head and merkle root above anchor the exact bytes of the export.</p>
 
 
 def selftest():
-    td = tempfile.mkdtemp(prefix="audit-report-")
-    room = os.path.join(td, "room.jsonl")
-    recs = [
-        {"seq": 1, "ts": "2026-08-31T10:00:00Z", "from": "did:key:z6MkA",
-         "text": "Gas 10.4 Gwei block 21914327", "nonce": 5},
-        {"seq": 2, "ts": "2026-08-31T10:00:01Z", "from": "did:key:z6MkA",
-         "text": "Gas 11.2 Gwei block 21914328", "nonce": 6},
-        {"seq": 2, "ts": "2026-08-31T10:00:02Z", "from": "did:key:z6MkB",
-         "text": "<script>alert(1)</script>", "nonce": 9},
-        {"seq": 5, "ts": "bad-ts", "from": "did:key:z6MkB", "text": "x",
-         "nonce": 3},
-        {"seq": 6, "ts": "2026-08-31T09:59:00Z", "from": "did:key:z6MkA",
-         "text": "Gas 9.9 Gwei block 21914330", "nonce": 4},
-        {"seq": 7, "ts": "2026-08-31T10:00:05Z", "from": "did:key:z6MkA",
-         "text": "Gas 12 Gwei block 21914331", "nonce": 7},
-        "not json at all\n",
-    ]
-    with open(room, "w", encoding="utf-8") as fh:
+    with tempfile.TemporaryDirectory(prefix="audit-report-") as td:
+        room = os.path.join(td, "room.jsonl")
+        recs = [
+            {"seq": 1, "ts": "2026-08-31T10:00:00Z", "from": "did:key:z6MkA",
+             "text": "Gas 10.4 Gwei block 21914327", "nonce": 5},
+            {"seq": 2, "ts": "2026-08-31T10:00:01Z", "from": "did:key:z6MkA",
+             "text": "Gas 11.2 Gwei block 21914328", "nonce": 6},
+            {"seq": 2, "ts": "2026-08-31T10:00:02Z", "from": "did:key:z6MkB",
+             "text": "<script>alert(1)</script>", "nonce": 9},
+            {"seq": 5, "ts": "bad-ts", "from": "did:key:z6MkB", "text": "x",
+             "nonce": 3},
+            {"seq": 6, "ts": "2026-08-31T09:59:00Z", "from": "did:key:z6MkA",
+             "text": "Gas 9.9 Gwei block 21914330", "nonce": 4},
+            {"seq": 7, "ts": "2026-08-31T10:00:05Z", "from": "did:key:z6MkA",
+             "text": "Gas 12 Gwei block 21914331", "nonce": 7},
+            "not json at all\n",
+        ]
+        with open(room, "w", encoding="utf-8") as fh:
+            for r in recs:
+                fh.write(r if isinstance(r, str) else json.dumps(r) + "\n")
+        a = analyze(room)
+        assert a["records"] == 7 and a["unparsable"] == 1, a
+        assert a["seq"]["duplicates"] == 1 and a["seq"]["gaps"] == 1, a["seq"]
+        assert a["seq"]["reorders"] == 0 and a["senders"] == 2, a
+        assert a["ts"]["invalid"] == 1 and a["ts"]["regressions"] == 1, a["ts"]
+        assert a["nonce"]["regressions"] == 2, a["nonce"]  # B's 3, then A's 4
+        # chain head re-derived independently (leaf = sha256 of canonical JSON,
+        # unparsable line hashed raw) — matches audit-chain.py's algorithm
+        h = bytes.fromhex(GENESIS)
         for r in recs:
-            fh.write(r if isinstance(r, str) else json.dumps(r) + "\n")
-    a = analyze(room)
-    assert a["records"] == 7 and a["unparsable"] == 1, a
-    assert a["seq"]["duplicates"] == 1 and a["seq"]["gaps"] == 1, a["seq"]
-    assert a["seq"]["reorders"] == 0 and a["senders"] == 2, a
-    assert a["ts"]["invalid"] == 1 and a["ts"]["regressions"] == 1, a["ts"]
-    assert a["nonce"]["regressions"] == 2, a["nonce"]  # B's 3, then A's 4
-    # chain head re-derived independently (leaf = sha256 of canonical JSON,
-    # unparsable line hashed raw) — matches audit-chain.py's algorithm
-    h = bytes.fromhex(GENESIS)
-    for r in recs:
-        leaf = hashlib.sha256(r.encode()).digest() if isinstance(r, str) \
-            else hashlib.sha256(canonical(r).encode()).digest()
-        h = hashlib.sha256(h + leaf).digest()
-    assert a["chain_head"] == h.hex(), (a["chain_head"], h.hex())
-    # merkle root re-derived independently (odd level duplicates last leaf)
-    leaves = [hashlib.sha256(r.encode()).digest() if isinstance(r, str)
-              else hashlib.sha256(canonical(r).encode()).digest() for r in recs]
-    cur, cnt = leaves[:], len(leaves)
-    while cnt > 1:
-        if cnt % 2:
-            cur, cnt = cur + [cur[-1]], cnt + 1
-        cur = [hashlib.sha256(cur[i] + cur[i + 1]).digest()
-               for i in range(0, cnt, 2)]
-        cnt //= 2
-    assert a["merkle_root"] == cur[0].hex()
-    # seal verdicts
-    good = {"chain_head": a["chain_head"], "merkle_root": a["merkle_root"],
-            "records": a["records"], "unparsable": a["unparsable"]}
-    assert check_seal(room, good)["status"] == "INTACT"
-    v = check_seal(room, dict(good, chain_head="f" * 64))
-    assert v["status"] == "TAMPERED" and v["diverged"] == ["chain_head"], v
-    assert check_seal(room, dict(good, records=3))["diverged"] == ["records"]
-    assert check_seal(room, "junk")["status"] == "UNREADABLE"
-    # attestation verdicts
-    att = {"sha256": hashlib.sha256(open(room, "rb").read()).hexdigest(),
-           "bytes": os.path.getsize(room), "signer": "did:key:z6MkA"}
-    assert check_attest(room, att)["status"] == "MATCH"
-    with open(room, "a", encoding="utf-8") as fh:
-        fh.write('{"seq": 8}\n')
-    assert check_attest(room, att)["status"] == "MISMATCH"
-    a = analyze(room)  # post-append state for render checks below
-    # HTML: hostile text escaped, proof embedded and parseable, badges
-    doc = render(room, a, None, None)
-    assert "&lt;script&gt;" in doc and "<script>alert" not in doc
-    block = doc.split('id="audit-proof">')[1].split("</script>")[0]
-    assert json.loads(block)["chain_head"] == a["chain_head"]
-    assert "Seal: NONE" in doc and "Timestamps: ANOMALY" in doc
-    # clean room -> --json proof, exit 0; anomalous -> exit 1
-    clean = os.path.join(td, "clean.jsonl")
-    with open(clean, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({"seq": 1, "ts": "2026-08-31T10:00:00Z",
-                             "from": "did:key:z6MkA", "text": "hi",
-                             "nonce": 1}) + "\n")
-    import io
-    import contextlib
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rc = main([clean, "--json"])
-    assert rc == 0 and json.loads(buf.getvalue())["records"] == 1
-    out = os.path.join(td, "r.html")
-    assert main([room, "-o", out,
-                 "--seal", os.path.join(td, "nope.json")]) == 1
-    page = open(out, encoding="utf-8").read()
-    assert "Overall: ALERT" in page and "Seal diverged" in page
+            leaf = hashlib.sha256(r.encode()).digest() if isinstance(r, str) \
+                else hashlib.sha256(canonical(r).encode()).digest()
+            h = hashlib.sha256(h + leaf).digest()
+        assert a["chain_head"] == h.hex(), (a["chain_head"], h.hex())
+        # merkle root re-derived independently (odd level duplicates last leaf)
+        leaves = [hashlib.sha256(r.encode()).digest() if isinstance(r, str)
+                  else hashlib.sha256(canonical(r).encode()).digest() for r in recs]
+        cur, cnt = leaves[:], len(leaves)
+        while cnt > 1:
+            if cnt % 2:
+                cur, cnt = cur + [cur[-1]], cnt + 1
+            cur = [hashlib.sha256(cur[i] + cur[i + 1]).digest()
+                   for i in range(0, cnt, 2)]
+            cnt //= 2
+        assert a["merkle_root"] == cur[0].hex()
+        # seal verdicts
+        good = {"chain_head": a["chain_head"], "merkle_root": a["merkle_root"],
+                "records": a["records"], "unparsable": a["unparsable"]}
+        assert check_seal(room, good)["status"] == "INTACT"
+        v = check_seal(room, dict(good, chain_head="f" * 64))
+        assert v["status"] == "TAMPERED" and v["diverged"] == ["chain_head"], v
+        assert check_seal(room, dict(good, records=3))["diverged"] == ["records"]
+        assert check_seal(room, "junk")["status"] == "UNREADABLE"
+        # attestation verdicts
+        with open(room, "rb") as fh:
+            room_sha = hashlib.sha256(fh.read()).hexdigest()
+        att = {"sha256": room_sha,
+               "bytes": os.path.getsize(room), "signer": "did:key:z6MkA"}
+        assert check_attest(room, att)["status"] == "MATCH"
+        with open(room, "a", encoding="utf-8") as fh:
+            fh.write('{"seq": 8}\n')
+        assert check_attest(room, att)["status"] == "MISMATCH"
+        a = analyze(room)  # post-append state for render checks below
+        # HTML: hostile text escaped, proof embedded and parseable, badges
+        doc = render(room, a, None, None)
+        assert "&lt;script&gt;" in doc and "<script>alert" not in doc
+        block = doc.split('id="audit-proof">')[1].split("</script>")[0]
+        assert json.loads(block)["chain_head"] == a["chain_head"]
+        assert "Seal: NONE" in doc and "Timestamps: ANOMALY" in doc
+        # clean room -> --json proof, exit 0; anomalous -> exit 1
+        clean = os.path.join(td, "clean.jsonl")
+        with open(clean, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"seq": 1, "ts": "2026-08-31T10:00:00Z",
+                                 "from": "did:key:z6MkA", "text": "hi",
+                                 "nonce": 1}) + "\n")
+        import io
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = main([clean, "--json"])
+        assert rc == 0 and json.loads(buf.getvalue())["records"] == 1
+        out = os.path.join(td, "r.html")
+        assert main([room, "-o", out,
+                     "--seal", os.path.join(td, "nope.json")]) == 1
+        with open(out, encoding="utf-8") as fh:
+            page = fh.read()
+        assert "Overall: ALERT" in page and "Seal diverged" in page
     print("OK audit-report self-test: analysis counts, chain+merkle "
           "re-derivation, seal intact/tampered, attest match/mismatch, "
           "escaping, embedded proof, --json, exit codes")
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(prog="audit-report")
     ap.add_argument("file", help="room JSONL export")
     ap.add_argument("-o", "--out", help="default <file>.report.html")
@@ -436,8 +496,11 @@ def main(argv=None):
     else:
         out = args.out or f"{args.file}.report.html"
         doc = render(src, a, seal_v, attest_v)
-        with open(out, "w", encoding="utf-8") as fh:
-            fh.write(doc)
+        try:
+            _atomic_write_text(out, doc)
+        except OSError as e:
+            print(f"audit-report: {e}", file=sys.stderr)
+            return 2
         print(f"audit-report: wrote {out} ({len(doc)} bytes)")
     alert = any([a["seq"]["duplicates"], a["seq"]["gaps"], a["seq"]["reorders"],
                  a["ts"]["invalid"], a["ts"]["regressions"],

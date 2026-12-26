@@ -54,13 +54,58 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 
 GENESIS = "0" * 64          # chain head of an empty log
 PREFIX_BYTES = 8            # 16 hex chars of each leaf kept in the seal
 EXAMPLES = 5                # max examples kept per finding class
+
+
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _atomic_write_text(path, content):
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    try:
+        st = os.lstat(target)
+        mode = stat.S_IMODE(st.st_mode) if not stat.S_ISLNK(st.st_mode) else None
+    except FileNotFoundError:
+        mode = None
+    if mode is None:
+        u = os.umask(0o077)
+        os.umask(u)
+        mode = 0o666 & ~u
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent,
+            prefix=f".{os.path.basename(target)}.", suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def canonical(record):
@@ -78,7 +123,10 @@ def leaf_digest(raw_line):
         rec = json.loads(s)
     except ValueError:
         return hashlib.sha256(raw_line.encode("utf-8")).digest(), None, False
-    return hashlib.sha256(canonical(rec).encode("utf-8")).digest(), rec, True
+    digest = hashlib.sha256(canonical(rec).encode("utf-8")).digest()
+    if not isinstance(rec, dict):
+        return digest, rec, False
+    return digest, rec, True
 
 
 def scan(path):
@@ -138,7 +186,7 @@ def record_at(path, index):
             if d is None:
                 continue
             if i == index:
-                if rec is None:
+                if not isinstance(rec, dict):
                     return {"index": index, "line": raw.strip()[:60]}
                 return {"index": index, "seq": rec.get("seq"),
                         "ts": rec.get("ts"), "from": str(rec.get("from"))[:24]}
@@ -182,7 +230,8 @@ def parse_ts(ts):
     if not isinstance(ts, str) or not ts:
         return None
     try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        val = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
     except ValueError:
         return None
 
@@ -206,11 +255,12 @@ def integrity_of(path):
             if d is None:
                 continue
             f["records"] += 1
-            if not ok:
+            if not ok or not isinstance(rec, dict):
                 f["unparsable"] += 1
                 continue
             seq, ts = rec.get("seq"), rec.get("ts")
-            if isinstance(seq, int) and isinstance(last_seq, int):
+            seq_is_int = isinstance(seq, int) and not isinstance(seq, bool)
+            if seq_is_int and isinstance(last_seq, int):
                 if seq == last_seq:
                     f["seq"]["duplicates"] += 1
                     note("seq", f"record {i}: seq {seq} repeats {last_seq}")
@@ -220,8 +270,8 @@ def integrity_of(path):
                 elif seq > last_seq + 1:
                     f["seq"]["gaps"] += 1
                     note("seq", f"record {i}: seq jumps {last_seq}->{seq}")
-            if isinstance(seq, int) or last_seq is None:
-                last_seq = seq if isinstance(seq, int) else last_seq
+            if seq_is_int:
+                last_seq = seq
             dt = parse_ts(ts)
             if dt is None:
                 if ts is not None:
@@ -233,7 +283,7 @@ def integrity_of(path):
             if dt is not None:
                 last_dt = dt
             sender, nonce = rec.get("from"), rec.get("nonce")
-            if isinstance(sender, str) and isinstance(nonce, int):
+            if isinstance(sender, str) and isinstance(nonce, int) and not isinstance(nonce, bool):
                 prev = last_nonce.get(sender)
                 if prev is not None and nonce <= prev:
                     f["nonce"]["regressions"] += 1
@@ -244,109 +294,109 @@ def integrity_of(path):
 
 
 def selftest():
-    td = tempfile.mkdtemp(prefix="audit-chain-")
+    with tempfile.TemporaryDirectory(prefix="audit-chain-") as td:
+        def wf(name, lines):
+            p = os.path.join(td, name)
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+            return p
 
-    def wf(name, lines):
-        p = os.path.join(td, name)
-        with open(p, "w", encoding="utf-8") as fh:
-            fh.write("\n".join(lines) + "\n")
-        return p
+        r1 = {"seq": 1, "ts": "2026-08-29T01:00:00Z", "from": "did:key:zA",
+              "text": "alpha", "nonce": 100}
+        r2 = {"seq": 2, "ts": "2026-08-29T01:00:01Z", "from": "did:key:zB",
+              "text": "beta", "nonce": 700}
+        r3 = {"seq": 3, "ts": "2026-08-29T01:00:02Z", "from": "did:key:zA",
+              "text": "gamma", "nonce": 101}
+        r4 = {"seq": 4, "ts": "2026-08-29T01:00:03Z", "from": "did:key:zB",
+              "text": "delta", "nonce": 701}
+        lines = [json.dumps(r) for r in (r1, r2, r3, r4)]
+        p = wf("clean.jsonl", lines)
 
-    r1 = {"seq": 1, "ts": "2026-08-29T01:00:00Z", "from": "did:key:zA",
-          "text": "alpha", "nonce": 100}
-    r2 = {"seq": 2, "ts": "2026-08-29T01:00:01Z", "from": "did:key:zB",
-          "text": "beta", "nonce": 700}
-    r3 = {"seq": 3, "ts": "2026-08-29T01:00:02Z", "from": "did:key:zA",
-          "text": "gamma", "nonce": 101}
-    r4 = {"seq": 4, "ts": "2026-08-29T01:00:03Z", "from": "did:key:zB",
-          "text": "delta", "nonce": 701}
-    lines = [json.dumps(r) for r in (r1, r2, r3, r4)]
-    p = wf("clean.jsonl", lines)
+        # canonical stability: key order / spacing must not move the leaf
+        d1, _, ok1 = leaf_digest(json.dumps(r1))
+        d2, _, ok2 = leaf_digest(json.dumps({k: r1[k] for k in reversed(r1)},
+                                            indent=2))
+        assert ok1 and ok2 and d1 == d2
+        assert leaf_digest(json.dumps(r2))[0] != d1
 
-    # canonical stability: key order / spacing must not move the leaf
-    d1, _, ok1 = leaf_digest(json.dumps(r1))
-    d2, _, ok2 = leaf_digest(json.dumps({k: r1[k] for k in reversed(r1)},
-                                        indent=2))
-    assert ok1 and ok2 and d1 == d2
-    assert leaf_digest(json.dumps(r2))[0] != d1
+        seal = make_seal(p, "clean.jsonl")
+        assert seal["records"] == 4 and seal["unparsable"] == 0
+        assert len(seal["chain_head"]) == 64 and len(seal["merkle_root"]) == 64
+        ok, v = verify_against(p, seal)
+        assert ok and v["first_divergence"] is None, v
 
-    seal = make_seal(p, "clean.jsonl")
-    assert seal["records"] == 4 and seal["unparsable"] == 0
-    assert len(seal["chain_head"]) == 64 and len(seal["merkle_root"]) == 64
-    ok, v = verify_against(p, seal)
-    assert ok and v["first_divergence"] is None, v
+        # merkle shapes: odd leaf count must still verify; roots must differ
+        p3 = wf("odd.jsonl", lines[:3])
+        seal3 = make_seal(p3)
+        assert seal3["records"] == 3
+        assert verify_against(p3, seal3)[0]
+        assert seal3["merkle_root"] != seal["merkle_root"]
 
-    # merkle shapes: odd leaf count must still verify; roots must differ
-    p3 = wf("odd.jsonl", lines[:3])
-    seal3 = make_seal(p3)
-    assert seal3["records"] == 3
-    assert verify_against(p3, seal3)[0]
-    assert seal3["merkle_root"] != seal["merkle_root"]
+        # empty log: genesis head, empty-prefix verify round-trips
+        p0 = wf("empty.jsonl", [])
+        seal0 = make_seal(p0)
+        assert seal0["records"] == 0 and seal0["chain_head"] == GENESIS
+        assert verify_against(p0, seal0)[0]
 
-    # empty log: genesis head, empty-prefix verify round-trips
-    p0 = wf("empty.jsonl", [])
-    seal0 = make_seal(p0)
-    assert seal0["records"] == 0 and seal0["chain_head"] == GENESIS
-    assert verify_against(p0, seal0)[0]
+        # text edit at record 1 -> first divergence exactly index 1
+        pt = wf("tampered.jsonl", [lines[0], json.dumps(dict(r2, text="evtl"))]
+                + lines[2:])
+        ok, v = verify_against(pt, seal)
+        assert not ok and v["first_divergence"]["index"] == 1, v
+        assert v["first_divergence"]["seq"] == 2
 
-    # text edit at record 1 -> first divergence exactly index 1
-    pt = wf("tampered.jsonl", [lines[0], json.dumps(dict(r2, text="evtl"))]
-            + lines[2:])
-    ok, v = verify_against(pt, seal)
-    assert not ok and v["first_divergence"]["index"] == 1, v
-    assert v["first_divergence"]["seq"] == 2
+        # deletion of record 2 -> shift detected at index 2
+        pd = wf("deleted.jsonl", lines[:2] + lines[3:])
+        ok, v = verify_against(pd, seal)
+        assert not ok and v["first_divergence"]["index"] == 2, v
 
-    # deletion of record 2 -> shift detected at index 2
-    pd = wf("deleted.jsonl", lines[:2] + lines[3:])
-    ok, v = verify_against(pd, seal)
-    assert not ok and v["first_divergence"]["index"] == 2, v
+        # swap records 0 and 1 -> divergence at index 0
+        pr = wf("reordered.jsonl", [lines[1], lines[0]] + lines[2:])
+        ok, v = verify_against(pr, seal)
+        assert not ok and v["first_divergence"]["index"] == 0, v
 
-    # swap records 0 and 1 -> divergence at index 0
-    pr = wf("reordered.jsonl", [lines[1], lines[0]] + lines[2:])
-    ok, v = verify_against(pr, seal)
-    assert not ok and v["first_divergence"]["index"] == 0, v
+        # insertion -> divergence at the insertion index
+        pi = wf("inserted.jsonl", lines[:2] + [json.dumps(dict(r1, seq=9))] + lines[2:])
+        ok, v = verify_against(pi, seal)
+        assert not ok and v["first_divergence"]["index"] == 2, v
 
-    # insertion -> divergence at the insertion index
-    pi = wf("inserted.jsonl", lines[:2] + [json.dumps(dict(r1, seq=9))] + lines[2:])
-    ok, v = verify_against(pi, seal)
-    assert not ok and v["first_divergence"]["index"] == 2, v
+        # truncation -> prefixes agree, count check fails, kind names it
+        ptr = wf("truncated.jsonl", lines[:3])
+        ok, v = verify_against(ptr, seal)
+        assert not ok and v["first_divergence"]["kind"] == "log ends early (records removed)", v
 
-    # truncation -> prefixes agree, count check fails, kind names it
-    ptr = wf("truncated.jsonl", lines[:3])
-    ok, v = verify_against(ptr, seal)
-    assert not ok and v["first_divergence"]["kind"] == "log ends early (records removed)", v
+        # integrity: dup seq, gap, reorder, ts regression, nonce replay
+        bad = [
+            {"seq": 5, "ts": "2026-08-29T02:00:00Z", "from": "zC", "nonce": 1},
+            {"seq": 5, "ts": "2026-08-29T02:00:01Z", "from": "zC", "nonce": 2},
+            {"seq": 9, "ts": "2026-08-29T02:00:02Z", "from": "zC", "nonce": 3},
+            {"seq": 8, "ts": "2026-08-29T01:59:00Z", "from": "zC", "nonce": 3},
+            {"seq": 10, "ts": "garbage", "from": "zC", "nonce": 4},
+        ]
+        pb = wf("bad.jsonl", [json.dumps(r) for r in bad] + ["not json"])
+        f = integrity_of(pb)
+        assert f["seq"]["duplicates"] == 1 and f["seq"]["gaps"] == 2
+        assert f["seq"]["reorders"] == 1, f["seq"]
+        assert f["ts"]["missing_or_invalid"] == 1 and f["ts"]["regressions"] == 1
+        assert f["nonce"]["regressions"] == 1, f["nonce"]
+        fc = integrity_of(p)
+        assert all(fc[k][c] == 0 for k in ("seq", "ts", "nonce")
+                   for c in fc[k] if isinstance(fc[k][c], int)), fc
 
-    # integrity: dup seq, gap, reorder, ts regression, nonce replay
-    bad = [
-        {"seq": 5, "ts": "2026-08-29T02:00:00Z", "from": "zC", "nonce": 1},
-        {"seq": 5, "ts": "2026-08-29T02:00:01Z", "from": "zC", "nonce": 2},
-        {"seq": 9, "ts": "2026-08-29T02:00:02Z", "from": "zC", "nonce": 3},
-        {"seq": 8, "ts": "2026-08-29T01:59:00Z", "from": "zC", "nonce": 3},
-        {"seq": 10, "ts": "garbage", "from": "zC", "nonce": 4},
-    ]
-    pb = wf("bad.jsonl", [json.dumps(r) for r in bad] + ["not json"])
-    f = integrity_of(pb)
-    assert f["seq"]["duplicates"] == 1 and f["seq"]["gaps"] == 2
-    assert f["seq"]["reorders"] == 1, f["seq"]
-    assert f["ts"]["missing_or_invalid"] == 1 and f["ts"]["regressions"] == 1
-    assert f["nonce"]["regressions"] == 1, f["nonce"]
-    fc = integrity_of(p)
-    assert all(fc[k][c] == 0 for k in ("seq", "ts", "nonce")
-               for c in fc[k] if isinstance(fc[k][c], int)), fc
+        # unparsable lines join the chain (raw-byte leaf) and are tamper-checked
+        pu = wf("mixed.jsonl", [lines[0], "not json", lines[1]])
+        su = make_seal(pu)
+        assert su["unparsable"] == 1 and verify_against(pu, su)[0]
+        pu2 = wf("mixed2.jsonl", [lines[0], "NOT json", lines[1]])
+        ok, v = verify_against(pu2, su)
+        assert not ok and v["first_divergence"]["index"] == 1, v
 
-    # unparsable lines join the chain (raw-byte leaf) and are tamper-checked
-    pu = wf("mixed.jsonl", [lines[0], "not json", lines[1]])
-    su = make_seal(pu)
-    assert su["unparsable"] == 1 and verify_against(pu, su)[0]
-    pu2 = wf("mixed2.jsonl", [lines[0], "NOT json", lines[1]])
-    ok, v = verify_against(pu2, su)
-    assert not ok and v["first_divergence"]["index"] == 1, v
-
-    print("OK: audit-chain self-test passed "
-          f"({seal['records']} recs, head {seal['chain_head'][:12]}…)")
+        print("OK: audit-chain self-test passed "
+              f"({seal['records']} recs, head {seal['chain_head'][:12]}…)")
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(prog="audit-chain")
     ap.add_argument("--self-test", action="store_true",
                     help="run built-in verification")
@@ -369,33 +419,39 @@ def main(argv=None):
         return
 
     default_seal = args.file + ".seal.json"
-    if args.cmd == "seal":
-        out = args.out or default_seal
-        s = make_seal(args.file)
-        with open(out, "w", encoding="utf-8") as fh:
-            json.dump(s, fh)
-        print(f"sealed {s['records']} records ({s['unparsable']} unparsable) "
-              f"head={s['chain_head']} merkle={s['merkle_root']} -> {out}")
-        return
-    if args.cmd == "verify":
-        spath = args.seal or default_seal
-        if not os.path.exists(spath):
-            print(f"audit-chain: no seal at {spath} (run: seal first)",
-                  file=sys.stderr)
-            raise SystemExit(2)
-        with open(spath, encoding="utf-8") as fh:
-            ok, v = verify_against(args.file, json.load(fh))
-        if args.json:
-            print(json.dumps(v, ensure_ascii=False))
-        elif ok:
-            print(f"OK: {v['records']} records match seal "
-                  f"(chain+merkle+count verified)")
-        else:
-            d = v["first_divergence"]
-            print(f"TAMPERED: {json.dumps(d, ensure_ascii=False)}")
-            print(f"checks: {v['checks']}")
-        raise SystemExit(0 if ok else 1)
-    f = integrity_of(args.file)
+    try:
+        if args.cmd == "seal":
+            out = args.out or default_seal
+            s = make_seal(args.file)
+            _atomic_write_text(out, json.dumps(s))
+            print(f"sealed {s['records']} records ({s['unparsable']} unparsable) "
+                  f"head={s['chain_head']} merkle={s['merkle_root']} -> {out}")
+            return
+        if args.cmd == "verify":
+            spath = args.seal or default_seal
+            if not os.path.exists(spath):
+                print(f"audit-chain: no seal at {spath} (run: seal first)",
+                      file=sys.stderr)
+                raise SystemExit(2)
+            with open(spath, encoding="utf-8") as fh:
+                seal_doc = json.load(fh)
+            if not isinstance(seal_doc, dict):
+                raise ValueError(f"seal {spath} is not a JSON object")
+            ok, v = verify_against(args.file, seal_doc)
+            if args.json:
+                print(json.dumps(v, ensure_ascii=False))
+            elif ok:
+                print(f"OK: {v['records']} records match seal "
+                      f"(chain+merkle+count verified)")
+            else:
+                d = v["first_divergence"]
+                print(f"TAMPERED: {json.dumps(d, ensure_ascii=False)}")
+                print(f"checks: {v['checks']}")
+            raise SystemExit(0 if ok else 1)
+        f = integrity_of(args.file)
+    except (OSError, ValueError) as exc:
+        print(f"audit-chain: {exc}", file=sys.stderr)
+        raise SystemExit(2)
     if args.json:
         print(json.dumps(f, ensure_ascii=False))
         return

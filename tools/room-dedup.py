@@ -74,7 +74,7 @@ def parse_line(line):
 def iter_records(paths):
     """Yield (path, rec-or-None) for every line; stdin when no paths."""
     for path in paths or ["-"]:
-        fh = sys.stdin if path == "-" else open(path, errors="replace")
+        fh = sys.stdin if path == "-" else open(path, encoding="utf-8", errors="replace")
         try:
             for line in fh:
                 yield path, parse_line(line)
@@ -130,23 +130,28 @@ def condense(records, key_mode="text", across=False):
 def report(paths, top, key_mode):
     """Aggregate flood statistics across inputs; print human summary."""
     total = malformed = 0
-    saved = 0                       # lines dropped by consecutive collapse
+    saved_run = 0
+    prev_key = None
+    seen_keys = set()
     tpl_count = collections.Counter()
     sender_count = collections.Counter()
     examples = {}
-    for path, rec in iter_records(paths):
+    for _path, rec in iter_records(paths):
         if rec is None:
             malformed += 1
             continue
         total += 1
         sig = template(rec.get("text", ""))
+        key = sig if key_mode == "text" else (rec.get("from", ""), sig)
+        if key == prev_key:
+            saved_run += 1
+        else:
+            prev_key = key
+        seen_keys.add(key)
         tpl_count[sig] += 1
         sender_count[rec.get("from", "?")] += 1
         examples.setdefault(sig, rec.get("text", ""))
-    def good():
-        return (r for _p, r in iter_records(paths) if r is not None)
-    saved_all = sum(d for _f, d, _s in condense(good(), key_mode, True))
-    saved_run = sum(d for _f, d, _s in condense(good(), key_mode, False))
+    saved_all = total - len(seen_keys)
     print(f"lines: {total}  malformed-skipped: {malformed}")
     print(f"distinct templates: {len(tpl_count)} "
           f"({100.0 * len(tpl_count) / max(1, total):.1f}% of lines)")
@@ -240,7 +245,18 @@ def self_test():
     print(f"self-test OK ({checks} assertions)")
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main():
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="Deduplicate repetitive agent messages in room audit "
                     "trails (JSONL); collapse runs, report floods.")
@@ -272,5 +288,9 @@ if __name__ == "__main__":
         main()
     except BrokenPipeError:
         # downstream closed early (head/grep -m); quiet success
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
         raise SystemExit(0)

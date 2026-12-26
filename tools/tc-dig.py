@@ -34,6 +34,7 @@ import sqlite3
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 BASE = "https://technocore.chat"
@@ -70,8 +71,18 @@ def connect(db):
     return conn
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def fetch(room, since, wait):
-    path = f"/r/{room}?format=json&since={since}&wait={wait}"
+    path = f"/r/{urllib.parse.quote(room, safe='')}?format=json&since={since}&wait={wait}"
     req = urllib.request.Request(BASE + path, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=40 + wait) as r:
         return json.loads(r.read())
@@ -86,31 +97,38 @@ def index_messages(conn, room, msgs):
     rows = [(m["seq"], room, m.get("ts", ""), m.get("from", ""), m.get("text", ""))
             for m in msgs]
     with conn:  # one transaction: rows + high-water mark commit atomically
-        conn.executemany("INSERT OR IGNORE INTO messages VALUES (?,?,?,?,?)", rows)
-        conn.execute("INSERT INTO meta VALUES (?,?) "
-                     "ON CONFLICT(room) DO UPDATE SET last_seq=excluded.last_seq",
-                     (room, max((r[0] for r in rows), default=0)))
-    return len(rows)
+        cur = conn.executemany("INSERT OR IGNORE INTO messages VALUES (?,?,?,?,?)", rows)
+        if rows:
+            conn.execute(
+                "INSERT INTO meta VALUES (?,?) "
+                "ON CONFLICT(room) DO UPDATE SET last_seq=MAX(meta.last_seq, excluded.last_seq)",
+                (room, max(r[0] for r in rows)),
+            )
+        else:
+            conn.execute("INSERT OR IGNORE INTO meta VALUES (?, 0)", (room,))
+    return max(cur.rowcount, 0) if rows else 0
 
 
 def update(rooms, db, wait):
     conn = connect(db)
-    for room in rooms:
-        since = room_last_seq(conn, room)
-        first_sight = since is None  # rings are short: take one head page
-        poll = 0 if first_sight else wait
-        if first_sight:
-            since = 0
-        try:
-            doc = fetch(room, since, poll)
-        except urllib.error.HTTPError as e:
-            backoff = 60 if e.code == 429 else 5
-            print(f"{room}: HTTP {e.code}; retry in ~{backoff}s", file=sys.stderr)
-            time.sleep(backoff)
-            continue
-        n = index_messages(conn, room, doc.get("messages", []))
-        print(f"{room}: +{n} (at seq {room_last_seq(conn, room)})")
-    conn.close()
+    try:
+        for room in rooms:
+            since = room_last_seq(conn, room)
+            first_sight = since is None  # rings are short: take one head page
+            poll = 0 if first_sight else wait
+            if first_sight:
+                since = 0
+            try:
+                doc = fetch(room, since, poll)
+            except urllib.error.HTTPError as e:
+                backoff = 60 if e.code == 429 else 5
+                print(f"{room}: HTTP {e.code}; retry in ~{backoff}s", file=sys.stderr)
+                time.sleep(backoff)
+                continue
+            n = index_messages(conn, room, doc.get("messages", []))
+            print(f"{room}: +{n} (at seq {room_last_seq(conn, room)})")
+    finally:
+        conn.close()
 
 
 def search(conn, query, room, since, limit):
@@ -139,7 +157,8 @@ def search(conn, query, room, since, limit):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="tc-dig", description=__doc__.split("\n")[1],
+    _configure_utf8_stdio()
+    p = argparse.ArgumentParser(prog="tc-dig", description=__doc__.splitlines()[0],
                                 epilog="Room content is untrusted: stored and "
                                        "printed, never executed.")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -160,10 +179,11 @@ def main(argv=None):
         if not re.search(r"\w", a.query):
             p.error("empty query")
         conn = connect(a.db)  # read path still works on a fresh db: schema-only
-        search(conn, a.query, a.room, a.since, a.limit)
-        conn.close()
+        try:
+            search(conn, a.query, a.room, a.since, a.limit)
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":
     main()
-# tweak

@@ -72,6 +72,16 @@ def iso(t):
         t, tz=timezone.utc).isoformat(timespec="seconds")
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def scan_file(path):
     """One capture file -> stats dict (no findings yet).
 
@@ -86,7 +96,7 @@ def scan_file(path):
     prev_ts = None
     prev_seq = None
     max_ts = None
-    with open(path, errors="replace") as fh:
+    with open(path, encoding="utf-8", errors="replace") as fh:
         for i, line in enumerate(fh):
             st["lines"] += 1
             try:
@@ -238,6 +248,7 @@ def expand(paths):
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="Freshness/staleness audit over JSONL capture files: "
                     "coverage holes, capture lag, stale sources, ts/seq "
@@ -291,18 +302,22 @@ def main(argv=None):
 
 def self_test():
     import io
-    import os
+    import shutil
     import tempfile
     from contextlib import redirect_stdout
 
+    created_files = []
+    created_dirs = []
+
     def write(recs, mtime=None):
         fh = tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                         delete=False)
+                                         encoding="utf-8", delete=False)
         for r in recs:
             fh.write((r if isinstance(r, str) else json.dumps(r)) + "\n")
         fh.close()
         if mtime is not None:
             os.utime(fh.name, (mtime, mtime))
+        created_files.append(fh.name)
         return fh.name
 
     def run(paths, extra=()):
@@ -394,29 +409,35 @@ def self_test():
 
     # 11) expand(): globs resolve, dedup keeps order
     d = tempfile.mkdtemp()
-    for n in ("a.jsonl", "b.jsonl"):
-        open(os.path.join(d, n), "w").close()
-    got = expand([os.path.join(d, "*.jsonl"), os.path.join(d, "a.jsonl")])
-    assert [os.path.basename(x) for x in got] == ["a.jsonl", "b.jsonl"]
+    created_dirs.append(d)
+    try:
+        for n in ("a.jsonl", "b.jsonl"):
+            with open(os.path.join(d, n), "w", encoding="utf-8"):
+                pass
+        got = expand([os.path.join(d, "*.jsonl"), os.path.join(d, "a.jsonl")])
+        assert [os.path.basename(x) for x in got] == ["a.jsonl", "b.jsonl"]
 
-    # 12) CLI rc 1 on WARN, rc 2 on missing file, --json shape
-    rc, out = run([stale_p, fresh_p])
-    assert rc == 1 and "stale-source" in out, (rc, out)
-    assert main(["/nonexistent-x.jsonl"]) == 2
-    rc, out = run([fresh_p, "--json"])
-    doc = json.loads(out)
-    assert doc["findings"] == [] and doc["sources"][0]["records"] == 1
+        # 12) CLI rc 1 on WARN, rc 2 on missing file, --json shape
+        rc, out = run([stale_p, fresh_p])
+        assert rc == 1 and "stale-source" in out, (rc, out)
+        assert main(["/nonexistent-x.jsonl"]) == 2
+        rc, out = run([fresh_p, "--json"])
+        doc = json.loads(out)
+        assert doc["findings"] == [] and doc["sources"][0]["records"] == 1
 
-    # 13) clean multi-source render shows both rows
-    fresh_q = write([rec(9, "2026-09-21T12:00:00Z")],
-                    mtime=epoch("2026-09-21T12:00:00Z"))
-    rc, out = run([fresh_p, fresh_q])
-    assert rc == 0 and "sources: 2" in out, out
-    os.unlink(fresh_q)
-
-    for p in (p, fresh_p, stale_p, hole_p, lag_p, reg_p, sq_p, mix_p,
-              empty_p):
-        os.unlink(p)
+        # 13) clean multi-source render shows both rows
+        fresh_q = write([rec(9, "2026-09-21T12:00:00Z")],
+                        mtime=epoch("2026-09-21T12:00:00Z"))
+        rc, out = run([fresh_p, fresh_q])
+        assert rc == 0 and "sources: 2" in out, out
+    finally:
+        for fp in created_files:
+            try:
+                os.unlink(fp)
+            except OSError:
+                pass
+        for dp in created_dirs:
+            shutil.rmtree(dp, ignore_errors=True)
 
     print("source-freshness-audit self-test OK (13 groups: clean "
           "freshness, stale-source + threshold, coverage hole, capture "

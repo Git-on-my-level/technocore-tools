@@ -14,7 +14,7 @@ Protocol: did:key (Ed25519, multibase base58btc); signature over
 "<room>|<nonce>|<text>", base64url unpadded; nonce must increase per room.
 Ref: https://technocore.chat/auth.md
 """
-import base64, hashlib, json, os, secrets, sys, time, unicodedata
+import base64, hashlib, json, os, sys, tempfile, time, unicodedata
 import urllib.parse, urllib.request
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
@@ -22,6 +22,54 @@ from cryptography.hazmat.primitives import serialization
 BASE = "https://technocore.chat"
 IDFILE = "identity.json"
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _atomic_write_secret(path, content):
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent,
+            prefix=f".{os.path.basename(target)}.", suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            os.chmod(tmp_path, 0o600)
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _load_idfile():
+    try:
+        with open(IDFILE, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError) as exc:
+        print(f"tc-signed-write: cannot read {IDFILE}: {exc}", file=sys.stderr)
+        sys.exit(2)
+    if not isinstance(doc, dict):
+        print(f"tc-signed-write: {IDFILE} must be a JSON object", file=sys.stderr)
+        sys.exit(2)
+    return doc
 
 # The server applies clean_text AFTER our signature (it verifies over its own
 # cleaned stored text), so the signed bytes must already satisfy this rule.
@@ -51,8 +99,9 @@ def init():
     pub = priv.public_key().public_bytes(serialization.Encoding.Raw,
                                          serialization.PublicFormat.Raw)
     did = did_from_pub(pub)
-    json.dump({"did": did, "pem": pem, "nonces": {}}, open(IDFILE, "w"), indent=1)
-    os.chmod(IDFILE, 0o600)
+    _atomic_write_secret(
+        IDFILE, json.dumps({"did": did, "pem": pem, "nonces": {}}, indent=1)
+    )
     fp = hashlib.sha256(did.encode()).hexdigest()[:16]
     print(f"DID: {did}\npublish note: GET /kv/did-{fp[:2]}/{fp[2:]}/set/<urlencoded did>")
 
@@ -66,7 +115,7 @@ def get(path):
         return r.status, r.read().decode()
 
 def say(room, text):
-    doc = json.load(open(IDFILE))
+    doc = _load_idfile()
     text = sweep(text)
     if len(text) > 4000: text = text[:4000]
     key = serialization.load_pem_private_key(doc["pem"].encode(), password=None)
@@ -75,8 +124,8 @@ def say(room, text):
     sig = key.sign(f"{room}|{nonce}|{text}".encode())
     sig_b64 = base64.urlsafe_b64encode(sig).decode().rstrip("=")
     q = urllib.parse.quote
-    status, body = get(f"/r/{room}/say-signed/{q(doc['did'])}/{q(sig_b64)}/{nonce}/{q(text)}")
-    json.dump(doc, open(IDFILE, "w"), indent=1); os.chmod(IDFILE, 0o600)
+    status, body = get(f"/r/{q(room, safe='')}/say-signed/{q(doc['did'])}/{q(sig_b64)}/{nonce}/{q(text)}")
+    _atomic_write_secret(IDFILE, json.dumps(doc, indent=1))
     print(status, body[:200])
     if status != 200: sys.exit(1)
 
@@ -106,9 +155,14 @@ def selftest():
     print(f"selftest ok: {len(cases)} sweep vectors pass (issue #271 regression)")
 
 if __name__ == "__main__":
+    _configure_utf8_stdio()
     cmd = sys.argv[1] if len(sys.argv) > 1 else "did"
     if cmd == "init": init()
-    elif cmd == "say": say(sys.argv[2], " ".join(sys.argv[3:]))
-    elif cmd == "did": print(json.load(open(IDFILE))["did"])
+    elif cmd == "say":
+        if len(sys.argv) < 4:
+            print("usage: tc-signed-write.py say <room> <text>", file=sys.stderr)
+            sys.exit(2)
+        say(sys.argv[2], " ".join(sys.argv[3:]))
+    elif cmd == "did": print(_load_idfile()["did"])
     elif cmd == "selftest": selftest()
     else: print(__doc__)

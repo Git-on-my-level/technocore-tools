@@ -183,7 +183,18 @@ def report(findings, summary):
     return "\n".join(lines), 1 if findings else 0
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("queue", help="job/offer queue JSONL")
     ap.add_argument("--storm", type=int, default=3,
@@ -289,24 +300,24 @@ def self_test():
     assert audit(storm, 3, 7200, 86400)[0] == \
         audit(storm, 3, 7200, 86400)[0], "deterministic"
 
-    tmp = tempfile.mkdtemp(prefix="jca-")
-    qp = os.path.join(tmp, "queue.jsonl")
-    with open(qp, "w") as fh:
-        fh.write(json.dumps({"job_id": "ok1", "kind": "review",
-                             "payload": "def div(a,b): return a/b",
-                             "posted_ts": 1000, "status": "served"})
-                 + "\n")
-    assert main([qp]) == 0
-    with open(qp, "a") as fh:
-        for i in range(3):
-            fh.write(json.dumps({"job_id": "dup%d" % i, "kind": "review",
+    with tempfile.TemporaryDirectory(prefix="jca-") as tmp:
+        qp = os.path.join(tmp, "queue.jsonl")
+        with open(qp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"job_id": "ok1", "kind": "review",
                                  "payload": "def div(a,b): return a/b",
-                                 "posted_ts": 2000 + i,
-                                 "status": "open"}) + "\n")
-        fh.write("{broken\n")
-    assert main([qp]) == 1
-    assert main([qp, "--storm", "1"]) == 2
-    assert main(["missing.jsonl"]) == 2
+                                 "posted_ts": 1000, "status": "served"})
+                     + "\n")
+        assert main([qp]) == 0
+        with open(qp, "a", encoding="utf-8") as fh:
+            for i in range(3):
+                fh.write(json.dumps({"job_id": "dup%d" % i, "kind": "review",
+                                     "payload": "def div(a,b): return a/b",
+                                     "posted_ts": 2000 + i,
+                                     "status": "open"}) + "\n")
+            fh.write("{broken\n")
+        assert main([qp]) == 1
+        assert main([qp, "--storm", "1"]) == 2
+        assert main(["missing.jsonl"]) == 2
     print("OK job-coalesce-audit: canonical payload identity (volatile "
           "fields dropped), unserved-storm, repost-after-served, "
           "storm-window, stale-open, determinism, CLI rc 0/1/2")

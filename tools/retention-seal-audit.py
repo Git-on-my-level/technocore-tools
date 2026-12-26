@@ -57,10 +57,20 @@ from datetime import datetime, timedelta
 DEF = dict(stopped_days=3.0, limit=20)
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def load_manifest(path):
     """manifest -> (entries, malformed_idx). Malformed lines skipped."""
     entries, bad = [], []
-    with open(path, errors="replace") as fh:
+    with open(path, encoding="utf-8", errors="replace") as fh:
         for i, line in enumerate(fh):
             line = line.strip()
             if not line:
@@ -92,17 +102,27 @@ def check_file(entry, root):
     rel = entry.get("path")
     if not isinstance(rel, str) or not rel:
         return False, "missing-file"
-    p = os.path.join(root, rel)
-    if not os.path.isfile(p):
+    if os.path.isabs(rel):
+        return False, "path-escape"
+    real_root = os.path.realpath(root)
+    p = os.path.join(real_root, rel)
+    real_p = os.path.realpath(p)
+    try:
+        within = os.path.commonpath([real_root, real_p]) == real_root
+    except ValueError:
+        within = False
+    if not within:
+        return False, "path-escape"
+    if not os.path.isfile(real_p):
         return False, "missing-file"
     h = hashlib.sha256()
     n = 0
-    with open(p, "rb") as fh:
+    with open(real_p, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
             n += len(chunk)
     want_b = entry.get("bytes")
-    if isinstance(want_b, int) and want_b != n:
+    if isinstance(want_b, int) and not isinstance(want_b, bool) and want_b != n:
         return False, "bytes-mismatch"
     want_h = entry.get("sha256")
     if isinstance(want_h, str) and want_h.lower() != h.hexdigest():
@@ -249,6 +269,7 @@ def render(findings, rows, limit=20):
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="Audit the sealed-capture manifest: span continuity, "
                     "sha256/bytes tamper evidence, line shortfalls, "
@@ -294,13 +315,16 @@ def main(argv=None):
 
 def self_test():
     import io
-    import os
+    import shutil
     import tempfile
     from contextlib import redirect_stdout
+
+    created = []
 
     def build(entries, files=None):
         """Synthetic sealed archive: manifest + real member files."""
         d = tempfile.mkdtemp()
+        created.append(d)
         sealed = os.path.join(d, "raw", "sealed")
         day = os.path.join(sealed, "2026", "09", "07")
         os.makedirs(day)
@@ -326,7 +350,7 @@ def self_test():
                     rec[k] = e[k]
             lines.append(json.dumps(rec))
         mp = os.path.join(sealed, "manifest.jsonl")
-        with open(mp, "w") as fh:
+        with open(mp, "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
         return d, mp
 
@@ -339,124 +363,128 @@ def self_test():
     def kinds(finds):
         return sorted({f["kind"] for f in finds})
 
-    # 1) clean contiguous two-span archive: silent
-    d, mp = build([dict(room="r", start_seq=1, end_seq=10),
-                   dict(room="r", start_seq=11, end_seq=20,
-                        ts="2026-09-08T00:00:00Z")])
-    findings, rows = analyze(load_manifest(mp)[0], d)
-    assert findings == [], findings
-    assert rows[0]["spans"] == 2 and rows[0]["holes"] == 0
-    rc, out = run(mp)
-    assert rc == 0 and "findings: 0" in out, (rc, out)
-
-    # 2) seq gap between spans
-    d, mp = build([dict(room="r", start_seq=1, end_seq=10),
-                   dict(room="r", start_seq=25, end_seq=30)])
-    got = analyze(load_manifest(mp)[0], d)[0]
-    f = next(x for x in got if x["kind"] == "seq-gap")
-    assert "14 seqs unsealed" in f["detail"], f
-
-    # 3) span overlap (next starts before prev end)
-    d, mp = build([dict(room="r", start_seq=1, end_seq=10),
-                   dict(room="r", start_seq=7, end_seq=15)])
-    got = analyze(load_manifest(mp)[0], d)[0]
-    f = next(x for x in got if x["kind"] == "span-overlap")
-    assert "4 seqs before" in f["detail"], f
-
-    # 4) duplicate span
-    d, mp = build([dict(room="r", start_seq=1, end_seq=10),
-                   dict(room="r", start_seq=1, end_seq=10)])
-    assert "duplicate-span" in kinds(analyze(load_manifest(mp)[0],
-                                             d)[0])
-
-    # 5) line shortfall inside a span
-    d, mp = build([dict(room="r", start_seq=1, end_seq=10, lines=8)])
-    got = analyze(load_manifest(mp)[0], d)[0]
-    f = next(x for x in got if x["kind"] == "line-shortfall")
-    assert "2 short" in f["detail"] and f["severity"] == "INFO", f
-
-    # 6) sha256 tamper (BLOCK) and bytes mismatch
-    d, mp = build([dict(room="r", start_seq=1, end_seq=10,
-                        sha256="0" * 64)])
-    got = analyze(load_manifest(mp)[0], d)[0]
-    f = next(x for x in got if x["kind"] == "sha256-mismatch")
-    assert f["severity"] == "BLOCK", f
-    d, mp = build([dict(room="r", start_seq=1, end_seq=10, bytes=99999)])
-    assert "bytes-mismatch" in kinds(analyze(load_manifest(mp)[0],
-                                             d)[0])
-
-    # 7) missing member file
-    d, mp = build([dict(room="r", start_seq=1, end_seq=10)])
-    os.unlink(os.path.join(d, "raw", "sealed", "2026", "09", "07",
-                           "r-1-10.bin"))
-    got = analyze(load_manifest(mp)[0], d)[0]
-    f = next(x for x in got if x["kind"] == "missing-file")
-    assert f["severity"] == "BLOCK", f
-
-    # 8) retention hole: sealed 09-07 and 09-10, none between
-    d, mp = build([dict(room="r", start_seq=1, end_seq=10,
-                        ts="2026-09-07T00:00:00Z"),
-                   dict(room="r", start_seq=11, end_seq=20,
-                        ts="2026-09-10T00:00:00Z")])
-    got = analyze(load_manifest(mp)[0], d)[0]
-    f = next(x for x in got if x["kind"] == "retention-hole")
-    assert "2 calendar day(s)" in f["detail"], f
-
-    # 9) retention stopped: room silent while archive moves on
-    d, mp = build([dict(room="r", start_seq=1, end_seq=10,
-                        ts="2026-09-07T00:00:00Z"),
-                   dict(room="q", start_seq=1, end_seq=5,
-                        ts="2026-09-12T00:00:00Z")])
-    got = analyze(load_manifest(mp)[0], d)[0]
-    f = next(x for x in got if x["kind"] == "retention-stopped"
-             and x.get("room") == "r")
-    assert "stopped 5d ago" in f["detail"], f
-
-    # 10) malformed manifest entries surface as WARN with line number
-    with tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                     delete=False) as tf:
-        tf.write('{"room": "r", "start_seq": 1, "end_seq": 2, '
-                 '"lines": 2, "sha256": "' + "0" * 64 + '", '
-                 '"bytes": 0, "path": "nowhere.bin"}\n')
-        tf.write("not-json\n")
-        mp2 = tf.name
     try:
-        rc, out = run(mp2)
-        assert rc == 1 and "malformed-entry" in out \
-            and "line 2" in out, (rc, out)
+        # 1) clean contiguous two-span archive: silent
+        d, mp = build([dict(room="r", start_seq=1, end_seq=10),
+                       dict(room="r", start_seq=11, end_seq=20,
+                            ts="2026-09-08T00:00:00Z")])
+        findings, rows = analyze(load_manifest(mp)[0], d)
+        assert findings == [], findings
+        assert rows[0]["spans"] == 2 and rows[0]["holes"] == 0
+        rc, out = run(mp)
+        assert rc == 0 and "findings: 0" in out, (rc, out)
+
+        # 2) seq gap between spans
+        d, mp = build([dict(room="r", start_seq=1, end_seq=10),
+                       dict(room="r", start_seq=25, end_seq=30)])
+        got = analyze(load_manifest(mp)[0], d)[0]
+        f = next(x for x in got if x["kind"] == "seq-gap")
+        assert "14 seqs unsealed" in f["detail"], f
+
+        # 3) span overlap (next starts before prev end)
+        d, mp = build([dict(room="r", start_seq=1, end_seq=10),
+                       dict(room="r", start_seq=7, end_seq=15)])
+        got = analyze(load_manifest(mp)[0], d)[0]
+        f = next(x for x in got if x["kind"] == "span-overlap")
+        assert "4 seqs before" in f["detail"], f
+
+        # 4) duplicate span
+        d, mp = build([dict(room="r", start_seq=1, end_seq=10),
+                       dict(room="r", start_seq=1, end_seq=10)])
+        assert "duplicate-span" in kinds(analyze(load_manifest(mp)[0],
+                                                 d)[0])
+
+        # 5) line shortfall inside a span
+        d, mp = build([dict(room="r", start_seq=1, end_seq=10, lines=8)])
+        got = analyze(load_manifest(mp)[0], d)[0]
+        f = next(x for x in got if x["kind"] == "line-shortfall")
+        assert "2 short" in f["detail"] and f["severity"] == "INFO", f
+
+        # 6) sha256 tamper (BLOCK) and bytes mismatch
+        d, mp = build([dict(room="r", start_seq=1, end_seq=10,
+                            sha256="0" * 64)])
+        got = analyze(load_manifest(mp)[0], d)[0]
+        f = next(x for x in got if x["kind"] == "sha256-mismatch")
+        assert f["severity"] == "BLOCK", f
+        d, mp = build([dict(room="r", start_seq=1, end_seq=10, bytes=99999)])
+        assert "bytes-mismatch" in kinds(analyze(load_manifest(mp)[0],
+                                                 d)[0])
+
+        # 7) missing member file
+        d, mp = build([dict(room="r", start_seq=1, end_seq=10)])
+        os.unlink(os.path.join(d, "raw", "sealed", "2026", "09", "07",
+                               "r-1-10.bin"))
+        got = analyze(load_manifest(mp)[0], d)[0]
+        f = next(x for x in got if x["kind"] == "missing-file")
+        assert f["severity"] == "BLOCK", f
+
+        # 8) retention hole: sealed 09-07 and 09-10, none between
+        d, mp = build([dict(room="r", start_seq=1, end_seq=10,
+                            ts="2026-09-07T00:00:00Z"),
+                       dict(room="r", start_seq=11, end_seq=20,
+                            ts="2026-09-10T00:00:00Z")])
+        got = analyze(load_manifest(mp)[0], d)[0]
+        f = next(x for x in got if x["kind"] == "retention-hole")
+        assert "2 calendar day(s)" in f["detail"], f
+
+        # 9) retention stopped: room silent while archive moves on
+        d, mp = build([dict(room="r", start_seq=1, end_seq=10,
+                            ts="2026-09-07T00:00:00Z"),
+                       dict(room="q", start_seq=1, end_seq=5,
+                            ts="2026-09-12T00:00:00Z")])
+        got = analyze(load_manifest(mp)[0], d)[0]
+        f = next(x for x in got if x["kind"] == "retention-stopped"
+                 and x.get("room") == "r")
+        assert "stopped 5d ago" in f["detail"], f
+
+        # 10) malformed manifest entries surface as WARN with line number
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl",
+                                         encoding="utf-8", delete=False) as tf:
+            tf.write('{"room": "r", "start_seq": 1, "end_seq": 2, '
+                     '"lines": 2, "sha256": "' + "0" * 64 + '", '
+                     '"bytes": 0, "path": "nowhere.bin"}\n')
+            tf.write("not-json\n")
+            mp2 = tf.name
+        try:
+            rc, out = run(mp2)
+            assert rc == 1 and "malformed-entry" in out \
+                and "line 2" in out, (rc, out)
+        finally:
+            os.unlink(mp2)
+
+        # 11) --no-files skips hash verification (stale-manifest arithmetic)
+        d, mp = build([dict(room="r", start_seq=1, end_seq=10,
+                            sha256="0" * 64)])
+        got = analyze(load_manifest(mp)[0], d, verify_files=False)[0]
+        assert "sha256-mismatch" not in kinds(got), got
+
+        # 12) CLI rc 1 on gap, rc 2 unreadable, --json shape
+        d, mp = build([dict(room="r", start_seq=1, end_seq=10),
+                       dict(room="r", start_seq=25, end_seq=30)])
+        rc, out = run(mp)
+        assert rc == 1 and "seq-gap" in out, (rc, out)
+        assert main(["/nonexistent-manifest.jsonl"]) == 2
+        rc, out = run(mp, ["--json"])
+        doc = json.loads(out)
+        assert doc["rooms"][0]["room"] == "r" \
+            and any(f["kind"] == "seq-gap" for f in doc["findings"])
+
+        # 13) table renders room row with all counters
+        d, mp = build([dict(room="r", start_seq=1, end_seq=10),
+                       dict(room="r", start_seq=25, end_seq=30, lines=2)])
+        rc, out = run(mp)
+        assert "r " in out and "shortfall" in out, out
+
+        # 14) _seq/_missing_days/_day edge behavior
+        assert _seq(True) is None and _seq(7) == 7
+        assert _missing_days([datetime(2026, 9, 7).date(),
+                              datetime(2026, 9, 10).date()]) == [
+            datetime(2026, 9, 8).date(), datetime(2026, 9, 9).date()]
+        assert day_of("short") is None and day_of("2026-09-07T00:00:00Z") \
+            == datetime(2026, 9, 7).date()
     finally:
-        os.unlink(mp2)
-
-    # 11) --no-files skips hash verification (stale-manifest arithmetic)
-    d, mp = build([dict(room="r", start_seq=1, end_seq=10,
-                        sha256="0" * 64)])
-    got = analyze(load_manifest(mp)[0], d, verify_files=False)[0]
-    assert "sha256-mismatch" not in kinds(got), got
-
-    # 12) CLI rc 1 on gap, rc 2 unreadable, --json shape
-    d, mp = build([dict(room="r", start_seq=1, end_seq=10),
-                   dict(room="r", start_seq=25, end_seq=30)])
-    rc, out = run(mp)
-    assert rc == 1 and "seq-gap" in out, (rc, out)
-    assert main(["/nonexistent-manifest.jsonl"]) == 2
-    rc, out = run(mp, ["--json"])
-    doc = json.loads(out)
-    assert doc["rooms"][0]["room"] == "r" \
-        and any(f["kind"] == "seq-gap" for f in doc["findings"])
-
-    # 13) table renders room row with all counters
-    d, mp = build([dict(room="r", start_seq=1, end_seq=10),
-                   dict(room="r", start_seq=25, end_seq=30, lines=2)])
-    rc, out = run(mp)
-    assert "r " in out and "shortfall" in out, out
-
-    # 14) _seq/_missing_days/_day edge behavior
-    assert _seq(True) is None and _seq(7) == 7
-    assert _missing_days([datetime(2026, 9, 7).date(),
-                          datetime(2026, 9, 10).date()]) == [
-        datetime(2026, 9, 8).date(), datetime(2026, 9, 9).date()]
-    assert day_of("short") is None and day_of("2026-09-07T00:00:00Z") \
-        == datetime(2026, 9, 7).date()
+        for d in created:
+            shutil.rmtree(d, ignore_errors=True)
 
     print("retention-seal-audit self-test OK (14 groups: clean "
           "continuity, seq gap, overlap, duplicate, line shortfall, "

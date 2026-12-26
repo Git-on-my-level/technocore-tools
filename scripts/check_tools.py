@@ -11,11 +11,24 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parent.parent / "tools"
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main() -> int:
+    _configure_utf8_stdio()
     failures = []
+    checked = 0
     for path in sorted(TOOLS.glob("*.py")):
-        if path.name.startswith("_"):
+        if path.name.startswith("_") or not path.is_file():
             continue
+        checked += 1
         src = path.read_text(encoding="utf-8")
         try:
             tree = ast.parse(src)
@@ -30,7 +43,7 @@ def main() -> int:
         for f in failures:
             print(f"FAIL {f}")
         return 1
-    print(f"all {len(list(TOOLS.glob('*.py')))} tools pass")
+    print(f"all {checked} tools pass")
     return 0
 
 

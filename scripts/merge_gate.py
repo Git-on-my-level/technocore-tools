@@ -14,14 +14,41 @@ import subprocess
 import sys
 
 REPO = "Git-on-my-level/technocore-tools"
-ALLOWED_PATH_PREFIXES = ("tools/", "scripts/", "docs/", "")
+GH_TIMEOUT_S = 60
 
 
-def sh(*args):
-    return subprocess.run(args, capture_output=True, text=True)
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def sh(*args, timeout: int = GH_TIMEOUT_S):
+    try:
+        return subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            args, returncode=124, stdout="", stderr=f"command timed out after {timeout}s"
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(
+            args, returncode=127, stdout="", stderr=str(exc)
+        )
 
 
 def main() -> int:
+    _configure_utf8_stdio()
     if len(sys.argv) < 2 or not sys.argv[1].isdigit():
         print("usage: merge_gate.py <PR-number>", file=sys.stderr)
         return 2
@@ -39,8 +66,11 @@ def main() -> int:
     if files.returncode != 0:
         print(f"REFUSED: could not read PR #{pr} files: {files.stderr}")
         return 1
-    bad = [f for f in files.stdout.split() if f and not f.startswith(("tools/", "scripts/", "docs/"))
-           and f not in ("README.md", ".gitignore", "ANNOUNCE.md", "LICENSE")]
+    bad = [
+        f for f in (line.strip() for line in files.stdout.splitlines())
+        if f and not f.startswith(("tools/", "scripts/", "docs/"))
+        and f not in ("README.md", ".gitignore", "ANNOUNCE.md", "LICENSE")
+    ]
     if bad:
         print(f"REFUSED: PR #{pr} touches protected paths: {bad} "
               "(automation may not merge workflow/config changes)")

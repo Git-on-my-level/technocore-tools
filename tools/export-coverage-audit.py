@@ -245,7 +245,7 @@ def emit_text(stats, findings):
     out = ["posts=%d exports=%d matched=%d lost=%d foreign=%d"
            % (stats["posts"], stats["exports"], stats["matched"],
               stats["lost_posts"], stats["foreign_exports"])]
-    for room in sorted(stats["rooms"]):
+    for room in sorted(stats["rooms"], key=lambda r: (r is None, "" if r is None else r)):
         row = stats["rooms"][room]
         cov = ("%.1f%%" % (100 * row["coverage"])
                if row["coverage"] is not None else "n/a")
@@ -261,12 +261,23 @@ def emit_text(stats, findings):
     return "\n".join(out)
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def run(args):
+    _configure_utf8_stdio()
     if args.capture == "-":
         posts, exports, errors = load_records(sys.stdin)
     else:
         try:
-            with open(args.capture, "r", errors="replace") as fh:
+            with open(args.capture, "r", encoding="utf-8", errors="replace") as fh:
                 posts, exports, errors = load_records(fh)
         except OSError:
             print("export-coverage-audit: cannot read %s" % args.capture,
@@ -307,7 +318,7 @@ def build_parser():
 
 
 def _write(path, records):
-    with open(path, "w") as fh:
+    with open(path, "w", encoding="utf-8") as fh:
         for rec in records:
             fh.write(json.dumps(rec) + "\n")
 
@@ -378,40 +389,33 @@ def self_test():
     assert junk == (None, None)
 
     # end-to-end: rc 1, --json shape, --room filter, clean rc 0, rc 2
-    warn_fh = tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                          delete=False)
-    warn_path = warn_fh.name
-    warn_fh.close()
-    clean_fh = tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                           delete=False)
-    clean_path = clean_fh.name
-    clean_fh.close()
-    _write(warn_path, [post("m-1", "kept"), post("m-9", "vanishes"),
-                       exp("m-1", "kept", seq=1), {"garbage": 1}])
-    _write(clean_path, [post("m-1", "kept"), exp("m-1", "kept", seq=1)])
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rc1 = run(build_parser().parse_args([warn_path]))
-    assert rc1 == 1 and "posted-not-landed" in buf.getvalue()
-    assert "parse-error" in buf.getvalue()
-    buf2 = io.StringIO()
-    with contextlib.redirect_stdout(buf2):
-        rcj = run(build_parser().parse_args([warn_path, "--json"]))
-    payload = json.loads(buf2.getvalue())
-    assert rcj == 1 and payload["lost_posts"] == 1
-    buf3 = io.StringIO()
-    with contextlib.redirect_stdout(buf3):
-        rc0 = run(build_parser().parse_args([clean_path, "--json"]))
-    assert rc0 == 0 and json.loads(buf3.getvalue())["findings"] == []
-    buf4 = io.StringIO()
-    with contextlib.redirect_stdout(buf4):
-        rcg = run(build_parser().parse_args([warn_path,
-                                             "--room", "ghost"]))
-    assert rcg == 1  # only the global parse-error WARN remains
-    assert "posted-not-landed" not in buf4.getvalue()
-    assert run(build_parser().parse_args(["/nonexistent.jsonl"])) == 2
-    for p in (warn_path, clean_path):
-        os.unlink(p)
+    with tempfile.TemporaryDirectory(prefix="export-cov-") as td:
+        warn_path = os.path.join(td, "warn.jsonl")
+        clean_path = os.path.join(td, "clean.jsonl")
+        _write(warn_path, [post("m-1", "kept"), post("m-9", "vanishes"),
+                           exp("m-1", "kept", seq=1), {"garbage": 1}])
+        _write(clean_path, [post("m-1", "kept"), exp("m-1", "kept", seq=1)])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc1 = run(build_parser().parse_args([warn_path]))
+        assert rc1 == 1 and "posted-not-landed" in buf.getvalue()
+        assert "parse-error" in buf.getvalue()
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rcj = run(build_parser().parse_args([warn_path, "--json"]))
+        payload = json.loads(buf2.getvalue())
+        assert rcj == 1 and payload["lost_posts"] == 1
+        buf3 = io.StringIO()
+        with contextlib.redirect_stdout(buf3):
+            rc0 = run(build_parser().parse_args([clean_path, "--json"]))
+        assert rc0 == 0 and json.loads(buf3.getvalue())["findings"] == []
+        buf4 = io.StringIO()
+        with contextlib.redirect_stdout(buf4):
+            rcg = run(build_parser().parse_args([warn_path,
+                                                 "--room", "ghost"]))
+        assert rcg == 1  # only the global parse-error WARN remains
+        assert "posted-not-landed" not in buf4.getvalue()
+        assert run(build_parser().parse_args(["/nonexistent.jsonl"])) == 2
     print("export-coverage-audit self-test OK (clean coverage + lag, "
           "lost post, injected record, text/author rewrite, text-key "
           "fallback, kind inference, --room/--json, rc 0/1/2, parse "

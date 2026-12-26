@@ -246,7 +246,7 @@ def self_test():
     # 5. end-to-end CLI: rc, verdict, digest determinism, malformed rc 2
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "refund.jsonl")
-        with open(p, "w") as fh:
+        with open(p, "w", encoding="utf-8") as fh:
             fh.write("\n".join(slash) + "\n")
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -262,7 +262,7 @@ def self_test():
             rc = main([p])
         assert rc == 1 and "window-slash" in buf.getvalue()
         bad = os.path.join(d, "bad.jsonl")
-        with open(bad, "w") as fh:
+        with open(bad, "w", encoding="utf-8") as fh:
             fh.write('{"action": "payout"}\n')
         buf = io.StringIO()
         with redirect_stdout(buf):

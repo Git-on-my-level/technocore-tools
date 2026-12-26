@@ -130,7 +130,7 @@ def self_test():
     cases = [
         # (claim, expect_ok)
         ({"metric": "notes", "value": 490914, "scope": "ns:flop-facts"}, False),
-        ({"metric": "notes", "value": 490914}, False),          # > 2621440 total? no — 490k < 2.6M total
+        ({"metric": "notes", "value": 490914}, True),           # 490k < 2.6M service total
         ({"metric": "notes_total", "value": 99999999}, False),
         ({"metric": "notes", "value": 120, "scope": "ns:flop-facts"}, True),
         ({"metric": "rooms_total", "value": 90000}, False),
@@ -144,9 +144,6 @@ def self_test():
     fails = 0
     for claim, expect in cases:
         ok, _ = check_claim(claim, lim)
-        # special-case: notes 490914 without scope = service total, which it does NOT exceed
-        if claim.get("metric") == "notes" and "scope" not in claim:
-            expect = True
         if ok != expect:
             print(f"FAIL: {claim} expected ok={expect} got ok={ok}")
             fails += 1
@@ -164,7 +161,18 @@ def self_test():
     return 0
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main():
+    _configure_utf8_stdio()
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("cmd", choices=["check", "limits"], nargs="?",
                    default="limits" if "--self-test" not in sys.argv else None)
@@ -182,7 +190,15 @@ def main():
         return
     if not a.report:
         p.error("check requires a report JSON path")
-    report = json.load(open(a.report))
+    try:
+        with open(a.report, encoding="utf-8") as fh:
+            report = json.load(fh)
+    except (OSError, ValueError) as exc:
+        print(f"audit-selfcheck: cannot read {a.report}: {exc}", file=sys.stderr)
+        sys.exit(2)
+    if not isinstance(report, dict):
+        print(f"audit-selfcheck: {a.report} must be a JSON object", file=sys.stderr)
+        sys.exit(2)
     limits = FALLBACK_LIMITS if a.offline else fetch_limits()
     warnings, checks = check_report(report, limits)
     for w in warnings:

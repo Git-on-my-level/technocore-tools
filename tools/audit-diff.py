@@ -53,7 +53,6 @@ JSON output) and prints OK on success.
 """
 
 import argparse
-import copy
 import json
 import sys
 
@@ -83,11 +82,22 @@ def load_report(path):
     if not isinstance(rep["scope"], dict) or not isinstance(
             rep["scope"].get("components", []), list):
         raise ReportError(f"{path}: scope.components must be a list")
-    if not isinstance(rep["findings"], list):
-        raise ReportError(f"{path}: findings must be a list")
+    if "excluded" in rep["scope"] and not isinstance(rep["scope"]["excluded"], list):
+        raise ReportError(f"{path}: scope.excluded must be a list")
+    if not isinstance(rep["findings"], list) or any(
+            not isinstance(f, dict) for f in rep["findings"]):
+        raise ReportError(f"{path}: findings must be a list of objects")
     rep.setdefault("methodology", [])
     rep.setdefault("tests", [])
     rep.setdefault("summary", {})
+    if not isinstance(rep["methodology"], list) or any(
+            not isinstance(p, dict) for p in rep["methodology"]):
+        raise ReportError(f"{path}: methodology must be a list of objects")
+    if not isinstance(rep["tests"], list) or any(
+            not isinstance(t, dict) for t in rep["tests"]):
+        raise ReportError(f"{path}: tests must be a list of objects")
+    if not isinstance(rep["summary"], dict):
+        raise ReportError(f"{path}: summary must be a JSON object")
     return rep
 
 

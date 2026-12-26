@@ -39,22 +39,32 @@ Proof records (JSONL) are checked against the schema. rc 0 = conformant,
 
 import argparse
 import json
+import math
 import re
 import sys
 
 KNOWN_ALGOS = {"sha256", "sha3-256", "blake2b", "keccak256", "poseidon"}
 GRANULARITIES = {"s": 1, "ms": 1e3, "ns": 1e9}
-# plausible epoch-magnitude bands (upper bounds) per granularity
-_EPOCH_NOW = 1.8e9
+# plausible epoch-magnitude bands per granularity
 GRAN_BANDS = {"s": (1e8, 1e10), "ms": (1e11, 1e13), "ns": (1e17, 1e19)}
 _ISO = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
                   r"(\.\d+)?(Z|[+-]\d{2}:?\d{2})$")
 _HEX = re.compile(r"^[0-9a-f]+$")
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def load_json_lines(path):
     """Read a JSONL file; '-' means stdin. Returns (records, errors)."""
-    fh = sys.stdin if path == "-" else open(path, errors="replace")
+    fh = sys.stdin if path == "-" else open(path, encoding="utf-8", errors="replace")
     recs, errs = [], []
     try:
         for i, line in enumerate(fh, 1):
@@ -73,7 +83,7 @@ def load_json_lines(path):
 
 def load_doc(path):
     """Load one JSON document (schema file)."""
-    with open(path, errors="replace") as fh:
+    with open(path, encoding="utf-8", errors="replace") as fh:
         return json.load(fh)
 
 
@@ -83,7 +93,7 @@ def lint_schema(doc):
     if not isinstance(doc, dict):
         return ["schema: not a JSON object"]
     v = doc.get("version")
-    if not isinstance(v, int) or v < 1:
+    if isinstance(v, bool) or not isinstance(v, int) or v < 1:
         out.append("schema.version: missing or not a positive integer")
     algos = doc.get("hash_algos")
     if not isinstance(algos, list) or not algos:
@@ -144,8 +154,12 @@ def _ts_violations(value, fmt, gran):
                 bad.append("fractional digits %d != %s granularity "
                            "(%d)" % (digits, gran, want))
         return bad
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not math.isfinite(value):
         bad.append("epoch timestamp not numeric (%r)" % (value,))
+        return bad
+    if gran not in GRAN_BANDS:
+        bad.append("unsupported epoch granularity (%r)" % (gran,))
         return bad
     lo, hi = GRAN_BANDS[gran]
     if not (lo <= value < hi):
@@ -154,8 +168,6 @@ def _ts_violations(value, fmt, gran):
     frac = float(value) - int(value)
     if gran == "s" and frac:
         bad.append("sub-second digits in a seconds-granularity timestamp")
-    if gran in ("s", "ms") and int(value) % 10 == 0 and value > lo * 10:
-        pass  # trailing zeros are legal; magnitude band decides
     return bad
 
 
@@ -247,6 +259,7 @@ def build_parser():
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     opt = build_parser().parse_args(argv)
     try:
         if opt.mode == "lint":
@@ -386,15 +399,15 @@ def self_test():
     root = tempfile.mkdtemp(prefix="proof-schema-")
     try:
         spath = os.path.join(root, "schema.json")
-        with open(spath, "w") as fh:
+        with open(spath, "w", encoding="utf-8") as fh:
             json.dump(good_schema, fh)
         ppath = os.path.join(root, "proofs.jsonl")
-        with open(ppath, "w") as fh:
+        with open(ppath, "w", encoding="utf-8") as fh:
             for p in proofs:
                 fh.write(json.dumps(p) + "\n")
         assert main(["verify", spath, ppath]) == 1
         cpath = os.path.join(root, "clean.jsonl")
-        with open(cpath, "w") as fh:
+        with open(cpath, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(proofs[0]) + "\n")
         assert main(["verify", spath, cpath]) == 0
         assert main(["lint", spath]) == 0

@@ -131,7 +131,18 @@ def findings_digest(findings):
     return hashlib.sha256(canon.encode()).hexdigest()[:16]
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="audit transcript signature/identity claims for "
                     "unverified assertions and possession-only bindings")
@@ -237,7 +248,7 @@ def self_test():
     # 5. end-to-end CLI: rc, verdict text, digest determinism, rc 2
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "claims.jsonl")
-        with open(p, "w") as fh:
+        with open(p, "w", encoding="utf-8") as fh:
             fh.write("\n".join(poss) + "\n")
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -254,7 +265,7 @@ def self_test():
             rc = main([p])
         assert rc == 1 and "bind-possession-only" in buf.getvalue()
         bad = os.path.join(d, "bad.jsonl")
-        with open(bad, "w") as fh:
+        with open(bad, "w", encoding="utf-8") as fh:
             fh.write('{"id": "z", "asserts": "trust_me"}\n')
         buf = io.StringIO()
         with redirect_stdout(buf):

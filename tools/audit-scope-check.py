@@ -279,17 +279,29 @@ def self_test():
                 ("ok.jsonl", [msg("protocol review covered economics")], 0),
                 ("bad.jsonl", [msg("audited, bullish, to the moon")], 1)):
             path = os.path.join(d, name)
-            with open(path, "w") as fh:
+            with open(path, "w", encoding="utf-8") as fh:
                 fh.write("\n".join(data))
             r = subprocess.run([sys.executable, os.path.abspath(__file__),
-                                path], capture_output=True, text=True)
+                                path], capture_output=True, text=True,
+                               encoding="utf-8", timeout=30)
             assert r.returncode == want_rc, (name, r.returncode, r.stdout)
             assert ("CLEAN" in r.stdout) == (want_rc == 0)
 
     print("audit-scope-check self-test: OK (6 checks, 5 finding codes)")
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="Label audit claims by scope type and surface uncovered "
                     "areas (economics/governance/operational)")
@@ -299,7 +311,7 @@ def main(argv=None):
                     help="run built-in verification")
     args = ap.parse_args(argv)
     try:
-        with open(args.file, errors="replace") as fh:
+        with open(args.file, encoding="utf-8", errors="replace") as fh:
             parsed = parse_lines(fh)
     except OSError as e:
         print(f"audit-scope-check: cannot read {args.file}: {e}",

@@ -304,7 +304,7 @@ def main(argv=None):
                     help="emit findings + roster as JSON")
     args = ap.parse_args(argv)
     try:
-        with open(args.capture, errors="replace") as fh:
+        with open(args.capture, errors="replace", encoding="utf-8") as fh:
             rows = [parse_line(line.rstrip("\n"), i)
                     for i, line in enumerate(fh)]
     except OSError as e:
@@ -336,7 +336,7 @@ def self_test():
 
     def run(lines, extra=()):
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                         delete=False) as tf:
+                                         delete=False, encoding="utf-8") as tf:
             for ln in lines:
                 tf.write((ln if isinstance(ln, str) else json.dumps(ln))
                          + "\n")

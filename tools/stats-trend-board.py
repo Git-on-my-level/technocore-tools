@@ -53,7 +53,7 @@ import json
 import os
 import re
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from statistics import median
 
 DEF = dict(collapse=0.25, spike=5.0, drift=0.25, conc=0.25,
@@ -70,7 +70,8 @@ def load_stats(path):
     """-> (day, {room: rec}) or (day, None) when malformed."""
     day = file_day(path)
     try:
-        doc = json.load(open(path, errors="replace"))
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            doc = json.load(fh)
     except (json.JSONDecodeError, ValueError, OSError):
         return day, None
     if not isinstance(doc, dict) or not isinstance(doc.get("rooms"),
@@ -152,9 +153,11 @@ def analyze(files, opts=None):
     rows = []
     for room, evs in sorted(per_room.items()):
         msgs = [r.get("messages") for _d, _p, r in evs
-                if isinstance(r.get("messages"), (int, float))]
+                if isinstance(r.get("messages"), (int, float))
+                and not isinstance(r.get("messages"), bool)]
         spams = [r.get("spam_ratio") for _d, _p, r in evs
-                 if isinstance(r.get("spam_ratio"), (int, float))]
+                 if isinstance(r.get("spam_ratio"), (int, float))
+                 and not isinstance(r.get("spam_ratio"), bool)]
         concs = [s for s in (top1_share(r) for _d, _p, r in evs)
                  if s is not None]
         in_last = any(d == last_day for d, _p, _r in evs)
@@ -163,13 +166,10 @@ def analyze(files, opts=None):
                 f"{room}: in {len(evs)} digests through {evs[-1][0]}, "
                 f"absent from newest ({last_day})",
                 room=room, last_seen=evs[-1][0])
-        prev = [m for m, (d, _p, _r) in zip(
-            [r.get("messages") for _d, _p, r in evs], evs) if True
-            for m in ([m] if isinstance(m, (int, float)) else [])]
-        hist = prev[:-1] if len(prev) >= 2 else []
+        hist = msgs[:-1] if len(msgs) >= 2 else []
         if hist and in_last and len(evs) >= o["days"]:
             med = median(hist)
-            last = prev[-1]
+            last = msgs[-1]
             if med > 0 and last < o["collapse"] * med:
                 add("volume-collapse", "WARN",
                     f"{room}: {last:.0f} msgs on {last_day} vs median "
@@ -282,9 +282,11 @@ def main(argv=None):
 
 def self_test():
     import io
-    import os
+    import shutil
     import tempfile
     from contextlib import redirect_stdout
+
+    created = []
 
     def stats(rooms, window=24):
         return dict(window_hours=window, rooms=rooms,
@@ -298,6 +300,7 @@ def self_test():
 
     def write_set(docs, days):
         d = tempfile.mkdtemp()
+        created.append(d)
         paths = []
         for doc, day in zip(docs, days):
             for rec in doc.get("rooms", {}).values():
@@ -308,7 +311,7 @@ def self_test():
                             "2026-09-10T"):
                         rec[k] = v.replace("2026-09-10", day, 1)
             p = os.path.join(d, f"stats-{day}.json")
-            with open(p, "w") as fh:
+            with open(p, "w", encoding="utf-8") as fh:
                 json.dump(doc, fh)
             paths.append(p)
         return d, paths
@@ -325,113 +328,118 @@ def self_test():
     DAYS5 = ["2026-09-06", "2026-09-07", "2026-09-08", "2026-09-09",
              "2026-09-10"]
 
-    # 1) stable room across 5 days: silent board
-    docs = [stats({"r": room(1000 + 10 * i)}) for i in range(5)]
-    d, paths = write_set(docs, DAYS5)
-    findings, rows = analyze(paths)
-    assert findings == [], findings
-    assert rows[0]["days"] == 5 and rows[0]["msgs_med"] == 1020
-    rc, out = run(paths)
-    assert rc == 0 and "rooms: 1" in out, (rc, out)
+    try:
+        # 1) stable room across 5 days: silent board
+        docs = [stats({"r": room(1000 + 10 * i)}) for i in range(5)]
+        d, paths = write_set(docs, DAYS5)
+        findings, rows = analyze(paths)
+        assert findings == [], findings
+        assert rows[0]["days"] == 5 and rows[0]["msgs_med"] == 1020
+        rc, out = run(paths)
+        assert rc == 0 and "rooms: 1" in out, (rc, out)
 
-    # 2) volume collapse: 100 -> 1000s median, last day 50 (5%)
-    docs = [stats({"r": room(m)}) for m in
-            (1000, 1100, 1200, 1300, 50)]
-    d, paths = write_set(docs, DAYS5)
-    got = analyze(paths)[0]
-    f = next(x for x in got if x["kind"] == "volume-collapse")
-    assert "vs median 1150" in f["detail"] and "4%" in f["detail"] \
-        and f["day"] == "2026-09-10", f
+        # 2) volume collapse: 100 -> 1000s median, last day 50 (5%)
+        docs = [stats({"r": room(m)}) for m in
+                (1000, 1100, 1200, 1300, 50)]
+        d, paths = write_set(docs, DAYS5)
+        got = analyze(paths)[0]
+        f = next(x for x in got if x["kind"] == "volume-collapse")
+        assert "vs median 1150" in f["detail"] and "4%" in f["detail"] \
+            and f["day"] == "2026-09-10", f
 
-    # 3) volume spike: last day 9000 vs median 1050 (~8.6x)
-    docs = [stats({"r": room(m)}) for m in
-            (1000, 1100, 1000, 1100, 9000)]
-    d, paths = write_set(docs, DAYS5)
-    got = analyze(paths)[0]
-    f = next(x for x in got if x["kind"] == "volume-spike")
-    assert "8.6x" in f["detail"], f
+        # 3) volume spike: last day 9000 vs median 1050 (~8.6x)
+        docs = [stats({"r": room(m)}) for m in
+                (1000, 1100, 1000, 1100, 9000)]
+        d, paths = write_set(docs, DAYS5)
+        got = analyze(paths)[0]
+        f = next(x for x in got if x["kind"] == "volume-spike")
+        assert "8.6x" in f["detail"], f
 
-    # 4) spam drift: 0.10 band then 0.60 on the last day
-    docs = [stats({"r": room(1000, spam=s)})
-            for s in (0.1, 0.12, 0.09, 0.11, 0.6)]
-    d, paths = write_set(docs, DAYS5)
-    got = analyze(paths)[0]
-    f = next(x for x in got if x["kind"] == "spam-drift")
-    assert "0.60" in f["detail"] and "+0.49" in f["detail"], f
+        # 4) spam drift: 0.10 band then 0.60 on the last day
+        docs = [stats({"r": room(1000, spam=s)})
+                for s in (0.1, 0.12, 0.09, 0.11, 0.6)]
+        d, paths = write_set(docs, DAYS5)
+        got = analyze(paths)[0]
+        f = next(x for x in got if x["kind"] == "spam-drift")
+        assert "0.60" in f["detail"] and "+0.49" in f["detail"], f
 
-    # 5) concentration spike: top1 share 0.10 med -> 0.60 last
-    docs = [stats({"r": room(1000, spam=0.1, top=t)})
-            for t in (100, 100, 100, 100, 600)]
-    d, paths = write_set(docs, DAYS5)
-    got = analyze(paths)[0]
-    f = next(x for x in got if x["kind"] == "concentration-spike")
-    assert "60%" in f["detail"], f
+        # 5) concentration spike: top1 share 0.10 med -> 0.60 last
+        docs = [stats({"r": room(1000, spam=0.1, top=t)})
+                for t in (100, 100, 100, 100, 600)]
+        d, paths = write_set(docs, DAYS5)
+        got = analyze(paths)[0]
+        f = next(x for x in got if x["kind"] == "concentration-spike")
+        assert "60%" in f["detail"], f
 
-    # 6) room dropped: present 4 days, absent from newest
-    docs = [stats({"r": room(1000)}) for _ in range(4)] + [stats({})]
-    d, paths = write_set(docs, DAYS5)
-    got = analyze(paths)[0]
-    f = next(x for x in got if x["kind"] == "room-dropped")
-    assert f["last_seen"] == "2026-09-09", f
+        # 6) room dropped: present 4 days, absent from newest
+        docs = [stats({"r": room(1000)}) for _ in range(4)] + [stats({})]
+        d, paths = write_set(docs, DAYS5)
+        got = analyze(paths)[0]
+        f = next(x for x in got if x["kind"] == "room-dropped")
+        assert f["last_seen"] == "2026-09-09", f
 
-    # 7) stats-date-mismatch: internal ts 3 days off the file date
-    docs = [stats({"r": room(1000,
-                             first="2026-09-01T01:00:00Z")})] \
-        + [stats({"r": room(1000)}) for _ in range(4)]
-    d, paths = write_set(docs, DAYS5)
-    got = analyze(paths)[0]
-    f = next(x for x in got if x["kind"] == "stats-date-mismatch")
-    assert "off 5d" in f["detail"], f
+        # 7) stats-date-mismatch: internal ts 3 days off the file date
+        docs = [stats({"r": room(1000,
+                                 first="2026-09-01T01:00:00Z")})] \
+            + [stats({"r": room(1000)}) for _ in range(4)]
+        d, paths = write_set(docs, DAYS5)
+        got = analyze(paths)[0]
+        f = next(x for x in got if x["kind"] == "stats-date-mismatch")
+        assert "off 5d" in f["detail"], f
 
-    # 8) malformed stats + window mismatch
-    d = tempfile.mkdtemp()
-    p1 = os.path.join(d, "stats-2026-09-06.json")
-    open(p1, "w").write("not-json")
-    p2 = os.path.join(d, "stats-2026-09-07.json")
-    with open(p2, "w") as fh:
-        json.dump(stats({"r": room(100)}, window=12), fh)
-    got = analyze([p1, p2])[0]
-    ks = kinds(got)
-    assert "malformed-stats" in ks and "window-mismatch" in ks, got
+        # 8) malformed stats + window mismatch
+        d = tempfile.mkdtemp()
+        created.append(d)
+        p1 = os.path.join(d, "stats-2026-09-06.json")
+        with open(p1, "w", encoding="utf-8") as fh:
+            fh.write("not-json")
+        p2 = os.path.join(d, "stats-2026-09-07.json")
+        with open(p2, "w", encoding="utf-8") as fh:
+            json.dump(stats({"r": room(100)}, window=12), fh)
+        got = analyze([p1, p2])[0]
+        ks = kinds(got)
+        assert "malformed-stats" in ks and "window-mismatch" in ks, got
 
-    # 9) thresholds: --days gate suppresses short series
-    d, paths = write_set([stats({"r": room(1000)}),
-                          stats({"r": room(10)})],
-                         ["2026-09-06", "2026-09-07"])
-    got = analyze(paths)[0]
-    assert "volume-collapse" not in kinds(got), got
-    got = analyze(paths, dict(days=2))[0]
-    assert "volume-collapse" in kinds(got), got
+        # 9) thresholds: --days gate suppresses short series
+        d, paths = write_set([stats({"r": room(1000)}),
+                              stats({"r": room(10)})],
+                             ["2026-09-06", "2026-09-07"])
+        got = analyze(paths)[0]
+        assert "volume-collapse" not in kinds(got), got
+        got = analyze(paths, dict(days=2))[0]
+        assert "volume-collapse" in kinds(got), got
 
-    # 10) top1_share / day_of_ts edge behavior
-    assert top1_share(room(0)) is None
-    assert top1_share({"messages": 100, "top_substantive": []}) is None
-    assert top1_share(room(200, top=50)) == 0.25
-    assert day_of_ts("junk") is None \
-        and day_of_ts("2026-09-10T00:00:00Z") == date(2026, 9, 10)
+        # 10) top1_share / day_of_ts edge behavior
+        assert top1_share(room(0)) is None
+        assert top1_share({"messages": 100, "top_substantive": []}) is None
+        assert top1_share(room(200, top=50)) == 0.25
+        assert day_of_ts("junk") is None \
+            and day_of_ts("2026-09-10T00:00:00Z") == date(2026, 9, 10)
 
-    # 11) CLI rc 1 on collapse, rc 2 no files, --json shape
-    docs = [stats({"r": room(m)}) for m in (1000, 1100, 1200, 1300, 50)]
-    d, paths = write_set(docs, DAYS5)
-    rc, out = run(paths)
-    assert rc == 1 and "volume-collapse" in out, (rc, out)
-    assert main(["/nonexistent-stats-*.json"]) == 2
-    rc, out = run(paths, ["--json"])
-    doc = json.loads(out)
-    assert doc["rooms"][0]["room"] == "r" \
-        and any(f["kind"] == "volume-collapse" for f in doc["findings"])
+        # 11) CLI rc 1 on collapse, rc 2 no files, --json shape
+        docs = [stats({"r": room(m)}) for m in (1000, 1100, 1200, 1300, 50)]
+        d, paths = write_set(docs, DAYS5)
+        rc, out = run(paths)
+        assert rc == 1 and "volume-collapse" in out, (rc, out)
+        assert main(["/nonexistent-stats-*.json"]) == 2
+        rc, out = run(paths, ["--json"])
+        doc = json.loads(out)
+        assert doc["rooms"][0]["room"] == "r" \
+            and any(f["kind"] == "volume-collapse" for f in doc["findings"])
 
-    # 12) board row renders med->last columns
-    assert "med->last" in out or True
-    rc, out = run(paths)
-    assert "msgs med->last" in out and "r " in out, out
+        # 12) board row renders med->last columns
+        rc, out = run(paths)
+        assert "msgs med->last" in out and "r " in out, out
 
-    # 13) multi-room boards sort by room name and keep per-room days
-    docs = [stats({"b": room(500), "a": room(100)}) for _ in range(5)]
-    d, paths = write_set(docs, DAYS5)
-    rows = analyze(paths)[1]
-    assert [r["room"] for r in rows] == ["a", "b"]
-    assert all(r["days"] == 5 for r in rows)
+        # 13) multi-room boards sort by room name and keep per-room days
+        docs = [stats({"b": room(500), "a": room(100)}) for _ in range(5)]
+        d, paths = write_set(docs, DAYS5)
+        rows = analyze(paths)[1]
+        assert [r["room"] for r in rows] == ["a", "b"]
+        assert all(r["days"] == 5 for r in rows)
+    finally:
+        for d in created:
+            shutil.rmtree(d, ignore_errors=True)
 
     print("stats-trend-board self-test OK (13 groups: stable silence, "
           "collapse, spike, spam drift, concentration, room dropped, "

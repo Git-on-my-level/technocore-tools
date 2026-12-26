@@ -103,7 +103,7 @@ def load_records(paths):
     """Files -> [{seq, ts, hour, did, kind, ...}] in arrival order."""
     out = []
     for p in paths:
-        with open(p, errors="replace") as fh:
+        with open(p, errors="replace", encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
                 if not line:
@@ -291,7 +291,18 @@ def render(findings, board, flt):
                                              f["detail"]))
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("captures", nargs="+", help="room capture JSONL / text")
     ap.add_argument("--did", help="filter: submitter DID substring")

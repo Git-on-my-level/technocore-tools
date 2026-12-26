@@ -86,10 +86,21 @@ JOURNAL_WINDOW_H = 48
 FAIL_ROOM_LIMIT = 2
 
 
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def census() -> list[tuple[str, int]]:
     req = urllib.request.Request(BASE + "/rooms?format=json",
                                  headers={"User-Agent": "tc-wave/1.0"})
-    d = json.load(urllib.request.urlopen(req, timeout=30))
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        d = json.load(resp)
     if isinstance(d, dict):
         d = d.get("rooms", [])
     return [(r["room"], int(r.get("window", 0))) for r in
@@ -111,7 +122,8 @@ def post(room: str, text: str) -> tuple[bool, str]:
         env = dict(os.environ)
         for run in (["init"], ["say", room, text]):
             r = subprocess.run([sys.executable, WRITE] + run, cwd=td, env=env,
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=60)
             if r.returncode != 0:
                 return False, (r.stdout + r.stderr).strip()[:120]
         return True, r.stdout.strip()[:80]
@@ -128,27 +140,41 @@ def announce_window(path: str, now: datetime | None = None) -> tuple[bool, str]:
         return False, (f"no announcement log at {path}; cannot verify a live "
                        f"window (override: --force)")
     now = now or datetime.now(timezone.utc)
-    for line in open(path):
-        try:
-            e = json.loads(line)
-            ts = datetime.fromisoformat(e["ts"].replace("Z", "+00:00"))
-        except Exception:
-            continue
-        if ts <= now < ts + timedelta(hours=24):
-            return True, f"live window: announcement {e['ts']} ({e.get('room')})"
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                e = json.loads(line)
+                ts = datetime.fromisoformat(e["ts"].replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+            except Exception:
+                continue
+            if ts <= now < ts + timedelta(hours=24):
+                return True, f"live window: announcement {e['ts']} ({e.get('room')})"
     return False, "no announcement with a live 24h window; probes would earn 0"
 
 
 def load_journal(path: str) -> list[dict]:
+    entries: list[dict] = []
     try:
-        with open(path) as f:
-            return [json.loads(l) for l in f if l.strip()]
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    entries.append(obj)
     except FileNotFoundError:
         return []
+    return entries
 
 
 def append_journal(path: str, entry: dict) -> None:
-    with open(path, "a") as f:
+    with open(path, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
 
 
@@ -209,11 +235,13 @@ def self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="tc-wave-selftest-") as td:
         # 1. announcement-window gate on fixtures
         live_log = os.path.join(td, "live.jsonl")
-        open(live_log, "w").write(json.dumps(
-            {"ts": (now - timedelta(hours=1)).isoformat(), "room": "meta"}) + "\n")
+        with open(live_log, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(
+                {"ts": (now - timedelta(hours=1)).isoformat(), "room": "meta"}) + "\n")
         stale_log = os.path.join(td, "stale.jsonl")
-        open(stale_log, "w").write(json.dumps(
-            {"ts": (now - timedelta(hours=30)).isoformat(), "room": "meta"}) + "\n")
+        with open(stale_log, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(
+                {"ts": (now - timedelta(hours=30)).isoformat(), "room": "meta"}) + "\n")
         ok, why = announce_window(live_log, now=now)
         check("announce_window: live announcement in-window", ok)
         ok, _ = announce_window(stale_log, now=now)
@@ -317,6 +345,7 @@ def add_args(ap: argparse.ArgumentParser) -> None:
 
 
 def main() -> int:
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser()
     add_args(ap)
     args = ap.parse_args()
@@ -335,7 +364,7 @@ def main() -> int:
         return 2
 
     hour = datetime.now(timezone.utc).hour
-    if not COMMUNITY_HOURS[0] <= hour < COMMUNITY_HOURS[1]:
+    if not args.dry_run and not COMMUNITY_HOURS[0] <= hour < COMMUNITY_HOURS[1]:
         print(f"refusing: {hour:02d}:00Z is outside community hours", file=sys.stderr)
         return 2
 
@@ -343,7 +372,8 @@ def main() -> int:
                (x.strip() for x in args.rooms.split(",") if x.strip())]
               if args.rooms else census())
     if args.census:
-        ranked = ranked[:args.max_rooms]
+        skip = {x.strip() for x in (args.skip or "").split(",") if x.strip()}
+        ranked = [(r, w) for r, w in ranked if r not in skip][:args.max_rooms]
     if args.rooms:
         bad = [r for r, _ in ranked if r not in LIVE_ROOMS]
         if bad:

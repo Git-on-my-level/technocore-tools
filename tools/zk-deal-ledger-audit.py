@@ -248,8 +248,19 @@ def render(findings):
     return counts
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv=None):
     """CLI: one capture path; --json emits machine-readable findings."""
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("file", help="captured zk_audit paper-deal ledger JSONL")
     ap.add_argument("--json", action="store_true", help="JSON findings output")

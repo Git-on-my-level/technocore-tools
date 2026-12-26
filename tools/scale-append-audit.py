@@ -153,7 +153,12 @@ def audit_enum(doc, entries):
             finds.append({"code": "claim-two-byte", "sev": WARN,
                           "detail": "%r at index %d encodes in the "
                                     "two-byte form" % (name, want)})
-    for s in doc.get("byte_samples") or []:
+    raw_samples = doc.get("byte_samples")
+    if raw_samples is not None and not isinstance(raw_samples, list):
+        finds.append({"code": "sample-malformed", "sev": WARN,
+                      "detail": "'byte_samples' is not a list; skipped"})
+        raw_samples = []
+    for s in raw_samples or []:
         if not isinstance(s, dict):
             continue
         name, hx = s.get("variant"), str(s.get("hex") or "").strip()
@@ -223,10 +228,11 @@ def report(finds, board, appended):
 
 
 def _write(dirname, doc):
-    path = tempfile.mktemp(suffix=".json", dir=dirname)
-    with open(path, "w", encoding="utf-8") as fh:
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", dir=dirname, encoding="utf-8", delete=False
+    ) as fh:
         json.dump(doc, fh)
-    return path
+        return fh.name
 
 
 def self_test():
@@ -354,26 +360,30 @@ def self_test():
         p_bad = _write(d, bad)
         base_cmd = [sys.executable, __file__]
         r = subprocess.run(base_cmd + [p_good, "--baseline", p_prev],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True,
+                           encoding="utf-8", timeout=60)
         assert r.returncode == 0 and "ValidatorActivation -> index 6" \
             in r.stdout and "appended at end: ValidatorActivation" \
             in r.stdout, r
         r = subprocess.run(base_cmd + [p_bad], capture_output=True,
-                           text=True, timeout=60)
+                           text=True, encoding="utf-8", timeout=60)
         assert r.returncode == 1 and "index-mismatch" in r.stdout, r
         r = subprocess.run(base_cmd + ["--json", p_good, "--baseline",
                                        p_prev],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True,
+                           encoding="utf-8", timeout=60)
         jdoc = json.loads(r.stdout)
         assert r.returncode == 0 and jdoc["appended"] == \
             ["ValidatorActivation"] and not jdoc["findings"], jdoc
         r = subprocess.run(base_cmd + [d + "/missing.json"],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True,
+                           encoding="utf-8", timeout=60)
         assert r.returncode == 2, r
-        with open(d + "/broken.json", "w") as fh:
+        with open(d + "/broken.json", "w", encoding="utf-8") as fh:
             fh.write("{oops")
         r = subprocess.run(base_cmd + [d + "/broken.json"],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True,
+                           encoding="utf-8", timeout=60)
         assert r.returncode == 2, r
     print("self-test covers: discriminant encode/decode 0/6/255/256/"
           "0xFFFF boundaries, strict decode errors, "

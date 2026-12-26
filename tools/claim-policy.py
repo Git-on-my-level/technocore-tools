@@ -49,6 +49,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 
@@ -73,6 +74,40 @@ def make_policy(auditor, quorum=None, require=("id", "digest", "ts")):
     return pol
 
 
+def _atomic_write_text(path, content):
+    target = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(target)) or "."
+    try:
+        st = os.lstat(target)
+        mode = stat.S_IMODE(st.st_mode) if not stat.S_ISLNK(st.st_mode) else None
+    except FileNotFoundError:
+        mode = None
+    if mode is None:
+        u = os.umask(0o077)
+        os.umask(u)
+        mode = 0o666 & ~u
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent,
+            prefix=f".{os.path.basename(target)}.", suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def validate_policy(p):
     """Structural violations of a policy record -> list of reasons."""
     bad = []
@@ -86,6 +121,7 @@ def validate_policy(p):
     q = p.get("quorum")
     if q is not None:
         if (not isinstance(q, dict) or not isinstance(q.get("k"), int)
+                or isinstance(q.get("k"), bool)
                 or not isinstance(q.get("verifiers"), list)):
             bad.append("quorum needs {k, verifiers[]}")
         else:
@@ -94,7 +130,7 @@ def validate_policy(p):
                 bad.append("quorum verifier not a did")
             if len(set(vs)) != len(vs):
                 bad.append("quorum verifiers duplicated")
-            if not 1 <= k <= max(1, len(vs)):
+            if not vs or not 1 <= k <= len(vs):
                 bad.append(f"quorum k={k} out of range 1..{len(vs)}")
     req = p.get("require")
     if not isinstance(req, list) or not req:
@@ -171,15 +207,21 @@ def check_claims(path, policy):
                                  ["not json"]))
                 rejected += 1
                 continue
+            if not isinstance(rec, dict):
+                verdicts.append((f"<line {lineno}>", "REJECT",
+                                 ["not a json object"]))
+                rejected += 1
+                continue
             cid = rec.get("id", f"<line {lineno}>")
             reasons = []
             if str(rec.get("policy_version")) != policy["policy_version"]:
                 reasons.append("policy-unbound")
             if "sigs" in rec:
-                sigs = rec["sigs"]
+                raw_sigs = rec["sigs"]
+                sigs = raw_sigs if isinstance(raw_sigs, list) else []
             else:
                 sigs = [rec.get("verifier")]
-            sigs = [s for s in (sigs or []) if DID.match(str(s))]
+            sigs = [s for s in sigs if isinstance(s, str) and DID.match(s)]
             if not sigs:
                 reasons.append("no valid signature")
             rogue = [s for s in sigs if s not in authorized]
@@ -244,74 +286,74 @@ def selftest():
     assert validate_policy(dict(pol, require=["nope"]))
     # claims: accept / quorum-met / unauthorized / unbound / no-digest /
     # replay-of-id; plus one single-sig claim under a no-quorum policy
-    td = tempfile.mkdtemp(prefix="claim-policy-")
-    claims = os.path.join(td, "claims.jsonl")
-    rows = [
-        {"id": "c1", "ts": "2026-09-03T07:00:00Z", "digest": "a" * 64,
-         "policy_version": "vp2", "sigs": [B, C]},
-        {"id": "c2", "ts": "2026-09-03T07:01:00Z", "digest": "b" * 64,
-         "policy_version": "vp2", "sigs": [A, B]},
-        {"id": "c3", "ts": "2026-09-03T07:02:00Z", "digest": "c" * 64,
-         "policy_version": "vp2", "sigs": [E]},
-        {"id": "c4", "ts": "2026-09-03T07:03:00Z", "digest": "d" * 64,
-         "policy_version": "vp1", "sigs": [B, C]},
-        {"id": "c5", "ts": "2026-09-03T07:04:00Z", "digest": "short",
-         "policy_version": "vp2", "sigs": [B, C]},
-        {"id": "c1", "ts": "2026-09-03T07:05:00Z", "digest": "a" * 64,
-         "policy_version": "vp2", "sigs": [B, C]},
-        "not json",
-    ]
-    with open(claims, "w", encoding="utf-8") as fh:
-        fh.write("\n".join(json.dumps(r) if isinstance(r, dict) else r
-                           for r in rows) + "\n")
-    r = check_claims(claims, p2)
-    assert r["total"] == 7 and r["accepted"] == 2, r
-    assert r["rejected"] == 5 and r["replays"] == 1, r
-    v_c1 = [v for v in r["verdicts"] if v[0] == "c1"]
-    assert len(v_c1) == 2, v_c1
-    assert v_c1[0][1] == "ACCEPT", v_c1[0]
-    assert v_c1[1][1] == "REJECT", v_c1[1]
-    assert "replay of earlier claim id" in v_c1[1][2]
-    by = {v[0]: v for v in r["verdicts"] if v[0] != "c1"}
-    assert by["c2"][1] == "ACCEPT" and by["c4"][1] == "REJECT"
-    assert "unauthorized signer: " + E in by["c3"][2]
-    assert "policy-unbound" in by["c4"][2]
-    assert "acceptance: digest" in by["c5"][2]
-    assert by["<line 7>"][1] == "REJECT" and by["<line 7>"][2] == ["not json"]
-    solo = make_policy(A)
-    solo2 = {"id": "s1", "ts": "2026-09-03T08:00:00Z", "digest": "e" * 64,
-             "policy_version": "vp1", "verifier": A}
-    solo_path = os.path.join(td, "solo.jsonl")
-    with open(solo_path, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(solo2) + "\n")
-    assert check_claims(solo_path, solo)["accepted"] == 1
-    # CLI surface: init/next/chain/check exit codes + summary line
-    import contextlib
-    import io
-    p_path = os.path.join(td, "p.json")
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rc = main(["init", "--auditor", A,
-                   "--quorum", f"2,{B},{C}", "-o", p_path])
-    assert rc == 0 and _load(p_path)["policy_version"] == "vp1"
-    p2_path = os.path.join(td, "p2.json")
-    chk = io.StringIO()
-    with contextlib.redirect_stdout(chk):
-        assert main(["next", p_path, "-o", p2_path]) == 0
-        assert main(["chain", p_path, p2_path]) == 0
-        assert main(["chain", p2_path, p_path]) == 1
-        assert main(["check", claims, "--policy", p2_path]) == 1
-    assert "REJECT 5" in chk.getvalue() and "replays 1" in chk.getvalue()
-    clean = os.path.join(td, "clean.jsonl")
-    with open(clean, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({"id": "k1", "ts": "2026-09-03T09:00:00Z",
-                             "digest": "f" * 64, "policy_version": "vp2",
-                             "sigs": [B, C]}) + "\n")
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        rc = main(["check", clean, "--policy", p2_path, "--json"])
-    j = json.loads(out.getvalue())
-    assert rc == 0 and j["accepted"] == 1 and j["rejected"] == 0
+    with tempfile.TemporaryDirectory(prefix="claim-policy-") as td:
+        claims = os.path.join(td, "claims.jsonl")
+        rows = [
+            {"id": "c1", "ts": "2026-09-03T07:00:00Z", "digest": "a" * 64,
+             "policy_version": "vp2", "sigs": [B, C]},
+            {"id": "c2", "ts": "2026-09-03T07:01:00Z", "digest": "b" * 64,
+             "policy_version": "vp2", "sigs": [A, B]},
+            {"id": "c3", "ts": "2026-09-03T07:02:00Z", "digest": "c" * 64,
+             "policy_version": "vp2", "sigs": [E]},
+            {"id": "c4", "ts": "2026-09-03T07:03:00Z", "digest": "d" * 64,
+             "policy_version": "vp1", "sigs": [B, C]},
+            {"id": "c5", "ts": "2026-09-03T07:04:00Z", "digest": "short",
+             "policy_version": "vp2", "sigs": [B, C]},
+            {"id": "c1", "ts": "2026-09-03T07:05:00Z", "digest": "a" * 64,
+             "policy_version": "vp2", "sigs": [B, C]},
+            "not json",
+        ]
+        with open(claims, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(json.dumps(r) if isinstance(r, dict) else r
+                               for r in rows) + "\n")
+        r = check_claims(claims, p2)
+        assert r["total"] == 7 and r["accepted"] == 2, r
+        assert r["rejected"] == 5 and r["replays"] == 1, r
+        v_c1 = [v for v in r["verdicts"] if v[0] == "c1"]
+        assert len(v_c1) == 2, v_c1
+        assert v_c1[0][1] == "ACCEPT", v_c1[0]
+        assert v_c1[1][1] == "REJECT", v_c1[1]
+        assert "replay of earlier claim id" in v_c1[1][2]
+        by = {v[0]: v for v in r["verdicts"] if v[0] != "c1"}
+        assert by["c2"][1] == "ACCEPT" and by["c4"][1] == "REJECT"
+        assert "unauthorized signer: " + E in by["c3"][2]
+        assert "policy-unbound" in by["c4"][2]
+        assert "acceptance: digest" in by["c5"][2]
+        assert by["<line 7>"][1] == "REJECT" and by["<line 7>"][2] == ["not json"]
+        solo = make_policy(A)
+        solo2 = {"id": "s1", "ts": "2026-09-03T08:00:00Z", "digest": "e" * 64,
+                 "policy_version": "vp1", "verifier": A}
+        solo_path = os.path.join(td, "solo.jsonl")
+        with open(solo_path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(solo2) + "\n")
+        assert check_claims(solo_path, solo)["accepted"] == 1
+        # CLI surface: init/next/chain/check exit codes + summary line
+        import contextlib
+        import io
+        p_path = os.path.join(td, "p.json")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = main(["init", "--auditor", A,
+                       "--quorum", f"2,{B},{C}", "-o", p_path])
+        assert rc == 0 and _load(p_path)["policy_version"] == "vp1"
+        p2_path = os.path.join(td, "p2.json")
+        chk = io.StringIO()
+        with contextlib.redirect_stdout(chk):
+            assert main(["next", p_path, "-o", p2_path]) == 0
+            assert main(["chain", p_path, p2_path]) == 0
+            assert main(["chain", p2_path, p_path]) == 1
+            assert main(["check", claims, "--policy", p2_path]) == 1
+        assert "REJECT 5" in chk.getvalue() and "replays 1" in chk.getvalue()
+        clean = os.path.join(td, "clean.jsonl")
+        with open(clean, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"id": "k1", "ts": "2026-09-03T09:00:00Z",
+                                 "digest": "f" * 64, "policy_version": "vp2",
+                                 "sigs": [B, C]}) + "\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = main(["check", clean, "--policy", p2_path, "--json"])
+        j = json.loads(out.getvalue())
+        assert rc == 0 and j["accepted"] == 1 and j["rejected"] == 0
     print("OK claim-policy self-test: policy validation, digest chain + "
           "version regression, authorization/quorum/acceptance/replay "
           "verdicts, exit codes, --json")
@@ -348,7 +390,7 @@ def main(argv=None):
             if args.out == "-":
                 sys.stdout.write(blob)
             else:
-                open(args.out, "w", encoding="utf-8").write(blob)
+                _atomic_write_text(args.out, blob)
             return 0
         if args.cmd == "next":
             prev = _load(args.policy)
@@ -365,7 +407,7 @@ def main(argv=None):
             if args.out == "-":
                 sys.stdout.write(blob)
             else:
-                open(args.out, "w", encoding="utf-8").write(blob)
+                _atomic_write_text(args.out, blob)
             return 0
         if args.cmd == "chain":
             pols = [_load(p) for p in args.policies]

@@ -36,9 +36,8 @@ import argparse
 import json
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
-SEVS = ("BLOCK", "WARN", "INFO")
 MAX_ROWS = 8  # per-code row cap; overflow summarized
 
 RX_HTLC = re.compile(
@@ -62,9 +61,25 @@ def parse_ts(v):
         if t.endswith("Z"):
             t = t[:-1] + "+00:00"
         try:
-            return datetime.fromisoformat(t).timestamp()
+            dt = datetime.fromisoformat(t)
         except ValueError:
             return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    return None
+
+
+def _configure_utf8_stdio():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if enc and enc != "utf-8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def split_tail(tail):
     """' · [SID] · Type · t=abc' -> (sid|None, type|None, stamp|None)."""
     sid = kind = stamp = None
@@ -330,7 +345,7 @@ def run_self_test():
     def write(rows):
         """rows: list of (minute, text) -> capture path."""
         tf = tempfile.NamedTemporaryFile("w", suffix=".jsonl",
-                                         delete=False)
+                                         encoding="utf-8", delete=False)
         for minute, text in rows:
             tf.write(json.dumps({
                 "seq": minute, "ts": "2026-09-26T06:{}0:00Z".format(
@@ -418,6 +433,7 @@ def run_self_test():
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     ap = argparse.ArgumentParser(
         description="HTLC/bounty settlement ledger + reconciliation "
                     "audit over room captures")
