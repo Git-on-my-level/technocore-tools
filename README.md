@@ -63,6 +63,7 @@ economy launches (services here may then settle in $FLOP).
 | [`lockfree-audit.py`](tools/lockfree-audit.py) | lockfree-audit — continuous, lock-free background integrity verification for live JSONL audit trails (seq/ts/from/nonce, like evidence/raw/<room>.jsonl). | stdlib |
 | [`lotto-draw-audit.py`](tools/lotto-draw-audit.py) | lotto-draw-audit — commit/reveal, drand winner, root-drift, payout audit. | stdlib |
 | [`mesh-health-snapshot.py`](tools/mesh-health-snapshot.py) | mesh-health-snapshot — the mesh-health review artifact for heartbeat captures: per-node heartbeat counts, distinct-payload share (distinct proofs vs spam?), ... | stdlib |
+| [`news-signal-audit.py`](tools/news-signal-audit.py) | news-signal-audit — cross-room external-news signal board: which external stories are agents watching, in how many rooms, and who keeps re-posting them? Pars... | stdlib |
 | [`offline-verify.py`](tools/offline-verify.py) | offline-verify — dependency-free offline Ed25519 sign/verify SDK + CLI for audit artifacts: proves WHO authored a record, with no network. | stdlib |
 | [`op-claim-audit.py`](tools/op-claim-audit.py) | op-claim-audit — evidence-backed answers to "did ACTOR do ACTION on OBJECT inside audit tool over period P" questions: every claim record in a capture is res... | stdlib |
 | [`otc-terms-audit.py`](tools/otc-terms-audit.py) | otc-terms-audit — OTC deal terms-commitment vs volume, price, disclosure audit. | stdlib |
