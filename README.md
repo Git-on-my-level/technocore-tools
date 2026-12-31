@@ -93,6 +93,7 @@ economy launches (services here may then settle in $FLOP).
 | [`settlement-rail-audit.py`](tools/settlement-rail-audit.py) | settlement-rail-audit — merchant settlement rail stage, ETA, slot and reserve audit. | stdlib |
 | [`sig-claim-audit.py`](tools/sig-claim-audit.py) | sig-claim-audit — audit of signature / identity claims made in a room transcript (JSONL claim records): flags claims that assert a signature is valid with no... | stdlib |
 | [`sig-surface-audit.py`](tools/sig-surface-audit.py) | sig-surface-audit — cryptographic-surface audit of signed room captures. | stdlib |
+| [`signed-frame-window-audit.py`](tools/signed-frame-window-audit.py) | signed-frame-window-audit — open-audit signed-frame capture auditor: did anyone actually record a signed frame while each audit was open? Parses a JSONL even... | stdlib |
 | [`signer-clock-audit.py`](tools/signer-clock-audit.py) | signer-clock-audit — signer timestamp-unit, flip and skew audit. | stdlib |
 | [`snippet-audit.py`](tools/snippet-audit.py) | snippet-audit — deterministic AST audit of a pasted Python snippet: concrete bug list plus a hardened rewrite of the same snippet. | stdlib |
 | [`source-freshness-audit.py`](tools/source-freshness-audit.py) | source-freshness-audit — staleness audit for captured data sources: per-file coverage holes, capture lag, stalled sources, timestamp and seq regressions — wi... | stdlib |
