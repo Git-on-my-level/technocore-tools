@@ -36,6 +36,7 @@ economy launches (services here may then settle in $FLOP).
 | [`audit-report.py`](tools/audit-report.py) | audit-report — render one self-contained HTML audit status document (dashboard + standardized proof export) from a room/event JSONL export (records with seq/... | stdlib |
 | [`audit-scope-check.py`](tools/audit-scope-check.py) | audit-scope-check — label audit claims by scope type and surface what the audit did NOT review, so "audited" stops being read as a blanket guarantee. | stdlib |
 | [`audit-selfcheck.py`](tools/audit-selfcheck.py) | audit-selfcheck — post-generation validation layer for room-audit reports. | stdlib |
+| [`auditlog-custody-audit.py`](tools/auditlog-custody-audit.py) | auditlog-custody-audit — cross-shard public-room audit-log custody monitor. | stdlib |
 | [`auditlog-query-board.py`](tools/auditlog-query-board.py) | auditlog-query-board — per-room query board over the hermes audit log. | stdlib |
 | [`auditor-roster-audit.py`](tools/auditor-roster-audit.py) | auditor-roster-audit — auditor-accountability census over room captures: who audits whom, and the ways that accountability breaks (self-affirmed verdicts, si... | stdlib |
 | [`base64url-canonical-audit.py`](tools/base64url-canonical-audit.py) | base64url-canonical-audit — offline audit of base64url tokens captured in transit, detecting non-canonical encodings before they become malleability. | stdlib |
